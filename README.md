@@ -2,6 +2,20 @@
 
 Your ring. Your watch. Your data.
 
+This fork adds optional private PostgreSQL sync and a **Compare** tab. Set your
+name and host URL in **Settings → Instance sync**, enable syncing, and use the same
+host on each person's phone. Each installation keeps its own identity; changing
+a name does not merge or overwrite another person's history.
+
+Sync preserves saved daily measurements, sleep records and Youra scores, including
+sleep stages and overnight heart-rate/HRV series when present. The comparison
+screen aligns people by local wake-up date and keeps missing values unavailable.
+The API and PostgreSQL run in Docker. No app accounts or passwords are required:
+use a trusted private network or VPN.
+
+See [private instance setup](docs/public/SYNC.md) and [server deployment](server/README.md).
+Upstream: [ytolba/Youra-Health](https://github.com/ytolba/Youra-Health).
+
 An independent, local-first iPhone dashboard for Oura ring records and read-only
 Apple Health data. Built with SwiftUI, Swift Charts and Rust. No required app backend,
 Oura API subscription, proprietary model download or bundled health database.
@@ -65,7 +79,7 @@ This is experimental software, not a medical device.
 
 ## Privacy and release
 
-Health records and confirmed check-ins stay on the iPhone by default; keys use device-only Keychain storage. Manual Hermes chats send only reviewed text and selected summaries. If a user enables the optional daily message, direct Oura sleep facts go over the user’s private tailnet to their Mac and the selected Hermes model; cloud model providers may retain data or charge, while a local model keeps inference on-device to that Mac. Device
+Health records and confirmed check-ins stay on the iPhone by default; keys use device-only Keychain storage. Enabling instance sync uploads saved daily records and scores to the configured host, visible to everyone in that private instance. Pairing keys and microphone audio are never uploaded by sync. Manual Hermes chats send only reviewed text and selected summaries. If a user enables the optional daily message, direct Oura sleep facts go over the user’s private tailnet to their Mac and the selected Hermes model; cloud model providers may retain data or charge, while a local model keeps inference on-device to that Mac. Device
 backups, manual exports and diagnostics may still contain sensitive data. Read
 [the release checklist](docs/public/RELEASING.md) and use the curated source
 packager before uploading anything. Never post pairing keys, health exports,
@@ -76,6 +90,6 @@ Based on [Open Health](https://github.com/Th0rgal/open_health) and
 reference, not copied frontend code or a bundled dependency.
 [Third-party notices](THIRD_PARTY_NOTICES.md) · [MIT license](LICENSE).
 
-The public repository is [ytolba/Youra-Health](https://github.com/ytolba/Youra-Health).
+This fork is [goldsziggy/Youra-Health](https://github.com/goldsziggy/Youra-Health).
 App identity is now Youra; upgrading does not require a reset, re-pairing, or a new bundle ID.
 Youra is independent and is not affiliated with Oura or Apple.

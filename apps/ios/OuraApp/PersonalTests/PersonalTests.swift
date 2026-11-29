@@ -298,6 +298,24 @@ final class PersonalTests: XCTestCase {
         XCTAssertEqual(records.count, 3)
         XCTAssertEqual(records.first?.fields["unknown_future_metric"], "42")
     }
+    @MainActor func testLegacyCacheKeepsRecordedWakeDateAfterTimeZoneChange() async throws {
+        let container = try ModelContainer(for: PersonalCachedDay.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        // Legacy payloads stored an absolute midnight, while the cache already
+        // retained the original calendar key. A different zone can display that
+        // timestamp on another date; the key must remain authoritative.
+        let legacy = PersonalDay(date: Date(timeIntervalSince1970: 1_795_905_000))
+        let row = PersonalCachedDay(dayKey: "2026-11-29", payload: try JSONEncoder().encode(legacy))
+        container.mainContext.insert(row)
+        try container.mainContext.save()
+        let worker = await Task.detached { PersonalCacheWorker(modelContainer: container) }.value
+        let loaded = try await worker.load()
+        XCTAssertEqual(loaded.days.first?.wakeDateKey, "2026-11-29")
+        XCTAssertEqual(loaded.days.first.map { PersonalAssembler.dayKey($0.date) }, "2026-11-29")
+        _ = try await worker.persist(loaded.days)
+        let again = try await worker.load()
+        XCTAssertEqual(again.days.count, 1)
+        XCTAssertEqual(again.days.first?.wakeDateKey, "2026-11-29")
+    }
     func testCacheDoesNotRewriteUnchangedDays() async throws {
         let container = try ModelContainer(for: PersonalCachedDay.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
         let worker = await Task.detached { PersonalCacheWorker(modelContainer: container) }.value

@@ -2,9 +2,41 @@ import Foundation
 import HealthKit
 
 enum PersonalAssembler {
-    static func build(ring: Summary?, health: PersonalHealthSnapshot, preferences: PersonalPreferences, now: Date = Date()) -> [PersonalDay] {
-        let calendar = Calendar.current
+    private struct RingNightIdentity: Hashable {
+        let identity: String
+        let end: Date
+        init(_ night: PersonalNight) {
+            self.init(identity: night.identity, end: night.end)
+        }
+        init(identity: String, end: Date) {
+            // A staging update does not change which physical ring recorded a night.
+            self.identity = identity.split(separator: "|").prefix(2).joined(separator: "|")
+            self.end = end
+        }
+    }
+    static func build(ring: Summary?, health: PersonalHealthSnapshot, preferences: PersonalPreferences, now: Date = Date(), existingDays: [PersonalDay] = [], calendar inputCalendar: Calendar = .current) -> [PersonalDay] {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = inputCalendar.timeZone
         let today = calendar.startOfDay(for: now)
+        // Rebuild measurements without moving a previously recorded ring night when
+        // the phone changes time zones. Activity and workouts retain their own dates.
+        var recordedDates: [RingNightIdentity: String] = [:]
+        for day in existingDays.sorted(by: { $0.date < $1.date }) {
+            guard let key = day.wakeDateKey else { continue }
+            for night in [day.directRingNight, day.liveNight, day.night].compactMap({ $0 }) {
+                guard night.identity.hasPrefix("direct-ring|") else { continue }
+                let identity = RingNightIdentity(night)
+                if recordedDates[identity] == nil { recordedDates[identity] = key }
+            }
+        }
+        let directID = "direct-ring|\(ring?.device?.serial ?? "unverified")"
+        let ringNights = (ring?.nights ?? []).compactMap { row -> (row: NightRow, night: PersonalNight?, key: String)? in
+            guard let endUnix = row.end_unix else { return nil }
+            let end = Date(timeIntervalSince1970: Double(endUnix))
+            let key = recordedDates[RingNightIdentity(identity: directID, end: end)] ?? dayKey(end, calendar: calendar)
+            return (row, makeRingNight(row, identity: directID), key)
+        }
+        let ringNightsByDate = Dictionary(grouping: ringNights, by: \.key)
         let sleep = (health.samples[HKCategoryTypeIdentifier.sleepAnalysis.rawValue] ?? []).compactMap { $0 as? HKCategorySample }
         let quantities = health.samples.mapValues { $0.compactMap { $0 as? HKQuantitySample } }
         let workouts = (health.samples[HKObjectType.workoutType().identifier] ?? []).compactMap { $0 as? HKWorkout }
@@ -13,14 +45,11 @@ enum PersonalAssembler {
         return (0..<120).reversed().map { offset in
             let date = calendar.date(byAdding: .day, value: -offset, to: today)!
             let end = calendar.date(byAdding: .day, value: 1, to: date)!
-            var day = PersonalDay(date: date)
-            let label = dayKey(date)
-            let ringNight = ring?.nights.filter { night in
-                guard let end = night.end_unix else { return false }
-                return calendar.isDate(Date(timeIntervalSince1970: Double(end)), inSameDayAs: date)
-            }.max { $0.durationS < $1.durationS }
-            let directID = "direct-ring|\(ring?.device?.serial ?? "unverified")"
-            let rn = ringNight.flatMap { makeRingNight($0, identity: directID) }
+            let label = dayKey(date, calendar: calendar)
+            var day = PersonalDay(date: date, wakeDateKey: label)
+            let selectedRing = ringNightsByDate[label]?.max { $0.row.durationS < $1.row.durationS }
+            let ringNight = selectedRing?.row
+            let rn = selectedRing?.night
             let hn = healthNight(samples: sleep, wakeDate: date)
             let preferred = preferences.source(.sleep)
             day.directRingNight = rn
@@ -141,8 +170,10 @@ enum PersonalAssembler {
             return day
         }
     }
-    static func dayKey(_ date: Date) -> String {
-        let parts = Calendar.current.dateComponents([.year, .month, .day], from: date)
+    static func dayKey(_ date: Date, calendar inputCalendar: Calendar = .current) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = inputCalendar.timeZone
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
         return String(format: "%04d-%02d-%02d", parts.year!, parts.month!, parts.day!)
     }
     static func unionHours(_ intervals: [(Date, Date)]) -> Double {

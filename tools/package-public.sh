@@ -16,7 +16,12 @@ cp apps/ios/generated/headers/module.modulemap "$BUNDLE/apps/ios/generated/heade
 cp tools/check-public.py tools/package-public.sh "$BUNDLE/tools/"
 cp tools/morning-brief/install.py tools/morning-brief/server.py tools/morning-brief/test_server.py "$BUNDLE/tools/morning-brief/"
 cp Cargo-public.toml "$BUNDLE/Cargo-public.toml"
-cp .github/workflows/public-ios.yml "$BUNDLE/.github/workflows/"
+cp .github/workflows/public-ios.yml .github/workflows/sync-server.yml "$BUNDLE/.github/workflows/"
+mkdir -p "$BUNDLE/server/tests"
+for file in app.py schema.sql Dockerfile compose.yaml requirements.txt requirements-dev.txt README.md .env.example .dockerignore .gitignore; do
+  cp "$REPO/server/$file" "$BUNDLE/server/"
+done
+cp "$REPO/server/tests/"*.py "$BUNDLE/server/tests/"
 APP="$REPO/apps/ios/OuraApp"
 for file in OuraApp.swift Models.swift Core.swift WorkCoordinator.swift Components.swift Reports.swift DayExport.swift RawData.swift HeartRate.swift Theme.swift BLETransport.swift RingSync.swift ProfileSettings.swift ModelProgress.swift CrashCatch.c CrashCatch.h Diagnostics.swift HealthExport.swift Info-personal.plist PersonalHealth.entitlements project-personal.yml project-public.yml Public.xcconfig Signing.example.xcconfig LaunchScreen.storyboard; do
   cp "$APP/$file" "$BUNDLE/apps/ios/OuraApp/"

@@ -121,6 +121,7 @@ enum PersonalArchive {
     }
     static func date(_ value: String) -> Date? {
         let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian); formatter.timeZone = .current
         formatter.dateFormat = "yyyy-MM-dd"; formatter.isLenient = false
         guard value.count == 10, let date = formatter.date(from: value), formatter.string(from: date) == value else { return nil }
         return date
@@ -165,10 +166,10 @@ enum PersonalArchive {
         return PersonalNight(start: start, end: end, source: .ring, identity: "oura-account-export|sleep", hours: duration, restorativeHours: restorative, stages: stages, heartRate: hr, reported: reported, bedStart: start, bedEnd: end, provenance: "Oura account export · official reported values")
     }
     static func merge(_ live: [PersonalDay], records: [PersonalArchiveRecord]) -> [PersonalDay] {
-        var days = Dictionary(uniqueKeysWithValues: live.map { (PersonalAssembler.dayKey($0.date), $0) })
+        var days = Dictionary(live.map { ($0.wakeDateKey ?? PersonalAssembler.dayKey($0.date), $0) }, uniquingKeysWith: { _, newer in newer })
         for (key, rows) in Dictionary(grouping: records, by: \.day) {
             guard let date = date(key) else { continue }
-            var day = days[key] ?? PersonalDay(date: date)
+            var day = days[key] ?? PersonalDay(date: date, wakeDateKey: key)
             if let current = day.night, !current.identity.hasPrefix("oura-account-export") { day.liveNight = current }
             day.archiveRecords = rows.sorted { $0.id < $1.id }
             let nights = rows.filter { ["sleepmodel", "sleep", "sleepsession"].contains($0.table) }.compactMap(night)

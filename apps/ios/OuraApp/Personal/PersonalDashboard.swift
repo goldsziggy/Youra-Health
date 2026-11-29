@@ -23,6 +23,7 @@ import UniformTypeIdentifiers
     private var journalLoaded = false
     private var insightRevision = 0
     let health = PersonalHealthReader()
+    let cloud = YouraCloudSync()
     private var cache: PersonalCacheWorker?
     private var authorized = UserDefaults.standard.bool(forKey: "personal.health.connected")
     private var refreshPending = false
@@ -66,6 +67,7 @@ import UniformTypeIdentifiers
         health.onChange = { [weak self] in
             Task { @MainActor in self?.scheduleRefresh(healthUpdate: true) }
         }
+        Task { await syncCloud() }
     }
     private func scheduleRefresh(healthUpdate: Bool = false) {
         scheduled?.cancel()
@@ -101,7 +103,9 @@ import UniformTypeIdentifiers
                 let ring = Core.base()
                 let snapshot = hasHealth ? try await reader.fetch(start: start, end: now) : PersonalHealthSnapshot()
                 let archive = try PersonalArchive.loadValidated()
-                let previous = oldDays.filter { $0.date < start }.map { day -> PersonalDay in
+                let rebuilt = PersonalAssembler.build(ring: ring.error == nil ? ring : nil, health: snapshot, preferences: preferences, now: now, existingDays: oldDays)
+                let rebuiltKeys = Set(rebuilt.compactMap(\.wakeDateKey))
+                let previous = oldDays.filter { !rebuiltKeys.contains($0.wakeDateKey ?? PersonalAssembler.dayKey($0.date)) }.map { day -> PersonalDay in
                     var cached = day
                     // Archive rows are merged again from the durable original store below.
                     cached.archiveRecords = nil
@@ -109,7 +113,7 @@ import UniformTypeIdentifiers
                     if cached.night?.identity.hasPrefix("oura-account-export") == true { cached.night = nil }
                     return cached
                 }
-                let built = PersonalArchive.merge(previous + PersonalAssembler.build(ring: ring.error == nil ? ring : nil, health: snapshot, preferences: preferences, now: now), records: archive)
+                let built = PersonalArchive.merge(previous + rebuilt, records: archive)
                 return (days: built, ringError: ring.error, archiveEmpty: archive.isEmpty)
             }.value
             if result.ringError != nil && !authorized && result.archiveEmpty {
@@ -120,6 +124,7 @@ import UniformTypeIdentifiers
             if changed { days = result.days }
             await prepareLive()
             lastRefresh = now
+            Task { await syncCloud() }
             status = authorized ? "Updated. Missing values can mean no samples or read access unavailable; HealthKit does not disclose read denial." : (result.ringError == nil ? "Ring data updated. Connect Apple Health for Apple Watch metrics." : "Imported history updated. Live ring data is unavailable; connect Apple Health for Apple Watch metrics.")
         } catch { status = "Refresh failed; cached data retained. \(error.localizedDescription)" }
     }
@@ -132,7 +137,10 @@ import UniformTypeIdentifiers
     func saveGoals() {
         guard !isDemo else { return }
         goals.save()
-        Task { await prepareLive() }
+        Task { await prepareLive(); await syncCloud() }
+    }
+    func syncCloud() async {
+        await cloud.sync(days: days, live: live, goals: goals, preferences: preferences, isDemo: isDemo)
     }
     private var presentationRevision = 0
     private func prepareLive() async {
@@ -245,6 +253,13 @@ struct PersonalDashboard: View {
         TabView(selection: $tab) {
             PersonalOverview(model: model, ring: ring, openRing: { tab = 2 }, openSettings: { tab = 3 }).tabItem { Label("Today", systemImage: "heart.text.square") }.tag(0)
             PersonalTrends(model: model).tabItem { Label("Trends", systemImage: "chart.xyaxis.line") }.tag(1)
+            Group {
+                if model.isDemo {
+                    ContentUnavailableView("Instance sync is off in Demo", systemImage: "person.2", description: Text("Demo records never upload and this preview does not read your private server."))
+                } else {
+                    YouraComparisonView(cloud: model.cloud, openSettings: { tab = 3 })
+                }
+            }.tabItem { Label("Compare", systemImage: "person.2") }.tag(4)
             PersonalRing(model: model, ring: ring).tabItem { Label("Ring", systemImage: "circle.circle") }.tag(2)
             PersonalSettings(model: model).tabItem { Label("Settings", systemImage: "gearshape") }.tag(3)
         }
@@ -410,6 +425,7 @@ struct PersonalSettings: View {
                 Section("Youra") {
                     NavigationLink { YouraHermesSettings(onDailyBriefEnabled: { await model.sendDailyBriefAfterOuraSync() }) } label: { Label("AI & Messages", systemImage: "waveform") }
                 }
+                YouraCloudSettingsSection(cloud: model.cloud, syncNow: { await model.syncCloud() }).disabled(model.isDemo)
                 Section("Apple Health") {
                     Button("Connect or review Apple Health access") { Task { await model.connectHealth() } }.disabled(model.refreshing || model.isDemo)
                     Text("Read-only access. Apple Watch records appear through Apple Health; no separate Bluetooth pairing is needed. HealthKit does not disclose read denial.").font(.footnote).foregroundStyle(.secondary)
@@ -447,7 +463,7 @@ struct PersonalSettings: View {
                     Text("Weights normalize automatically. Baselines use the preceding 30 calendar days and require 14 comparable measurements per component. HRV methods and device identities stay separate.").font(.footnote)
                 }
                 Section("Privacy") {
-                    Text("Read-only Apple Health. Ring records, daily summaries and confirmed check-ins are stored on this iPhone. No app account, required backend, or iCloud synchronization.")
+                    Text("Read-only Apple Health. Records stay on this iPhone unless you enable instance sync. Sync uploads saved daily measurements, sleep records and scores to your host, where everyone in that private instance can view them. There is no app account or iCloud synchronization.")
                     Text("Optional Hermes chats send only the text and context you review before Send. If enabled in AI & Messages, a daily iMessage sends only a complete direct Bluetooth Oura sleep summary to your configured Hermes server and existing Photon channel. Your server or model provider may retain submitted text and charge for processing. Microphone audio is never sent.").font(.footnote)
                     Text("Device backups may include local health files. Diagnostics and manual exports can contain health data.").font(.footnote).foregroundStyle(.secondary)
                 }

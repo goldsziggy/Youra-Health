@@ -202,6 +202,9 @@ struct PersonalWorkout: Codable, Identifiable {
 }
 struct PersonalDay: Codable, Identifiable {
     var date: Date
+    // Keep the recorded local wake date stable when the phone changes time zones.
+    // Optional so existing caches decode; their stored dayKey supplies the migration.
+    var wakeDateKey: String? = nil
     var values: [String: PersonalValue] = [:]
     var night: PersonalNight?
     // Optional for old-cache compatibility; preserves partial live nights when an

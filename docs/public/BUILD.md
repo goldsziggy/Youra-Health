@@ -8,8 +8,8 @@ credentials, server account or backend. Optional Hermes uses your own server. Al
 this repository; a sibling `open_oura` checkout is no longer required.
 
 ```sh
-git clone https://github.com/ytolba/StrictlyHealth.git
-cd StrictlyHealth
+git clone https://github.com/goldsziggy/Youra-Health.git
+cd Youra-Health
 brew install xcodegen
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 bash apps/ios/build-xcframework.sh
@@ -31,6 +31,11 @@ Select your connected iPhone and Run. Keep the HealthKit and Bluetooth capabilit
 enabled. Provisioning must support HealthKit; a free Apple Personal Team may not
 support the required capabilities. This project's lack of an Oura membership does
 not remove Apple's code-signing requirements.
+
+For shared PostgreSQL history, follow [instance sync setup](SYNC.md). Each phone
+uses its own name and identity, with the same host URL. No additional Apple cloud
+capability is needed. The app permits HTTP for private hosts; use HTTPS when
+connecting through a remote reverse proxy.
 
 ## First launch
 

@@ -1,0 +1,374 @@
+import Foundation
+import Combine
+import CryptoKit
+
+struct YouraCloudUser: Codable, Identifiable {
+    let id: UUID
+    let name: String
+    let timeZone: String
+    let updatedAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case id, name
+        case timeZone = "time_zone", updatedAt = "updated_at"
+    }
+}
+
+/// The original normalized day is retained alongside the comparison fields.
+/// Pairing keys and the raw ring database never enter this payload.
+struct YouraCloudPayload: Codable {
+    let day: PersonalDay
+    let goals: PersonalGoals
+    let preferences: PersonalPreferences
+}
+
+struct YouraCloudDay: Codable {
+    let date: String
+    let sleepScore: Int?
+    let activityScore: Int?
+    let recoveryScore: Int?
+    let sleepHours: Double?
+    let sleepGoalHours: Double
+    let efficiency: Double?
+    let restingHR: Double?
+    let hrv: Double?
+    let hrvMethod: String?
+    let steps: Double?
+    let activeEnergy: Double?
+    let sleepSource: String?
+    let scoreVersion: String
+    var payload: YouraCloudPayload?
+
+    enum CodingKeys: String, CodingKey {
+        case date, efficiency, hrv, steps, payload
+        case sleepScore = "sleep_score", activityScore = "activity_score", recoveryScore = "recovery_score"
+        case sleepHours = "sleep_hours", sleepGoalHours = "sleep_goal_hours", restingHR = "resting_hr"
+        case hrvMethod = "hrv_method", activeEnergy = "active_energy", sleepSource = "sleep_source", scoreVersion = "score_version"
+    }
+
+    static func make(day: PersonalDay, live: PersonalLiveSnapshot, goals: PersonalGoals,
+                     preferences: PersonalPreferences, calendar: Calendar = .current) -> Self {
+        let selected = live.byDate[day.date]
+        let scores = live.scores[day.date]
+        let night = selected?.night
+        return Self(date: day.wakeDateKey ?? YouraCloudSync.dateKey(day.date, calendar: calendar),
+                    sleepScore: scores?.sleep.score, activityScore: scores?.activity.score,
+                    recoveryScore: scores?.recovery.score,
+                    sleepHours: night?.hours ?? selected?.value(.sleep)?.value,
+                    sleepGoalHours: goals.sleepHours, efficiency: night?.value(.efficiency),
+                    restingHR: selected?.value(.restingHR)?.value, hrv: selected?.value(.hrv)?.value,
+                    hrvMethod: selected?.value(.hrv)?.method ?? night?.hrvMethod,
+                    steps: selected?.value(.steps)?.value, activeEnergy: selected?.value(.energy)?.value,
+                    sleepSource: night?.sleepSourceTitle,
+                    scoreVersion: "youra-goals-v1",
+                    payload: YouraCloudPayload(day: day, goals: goals, preferences: preferences))
+    }
+}
+
+struct YouraCloudComparisonEntry: Decodable, Identifiable {
+    let user: YouraCloudUser
+    let day: YouraCloudDay?
+    var id: UUID { user.id }
+}
+
+struct YouraCloudComparison: Decodable {
+    let date: String
+    let users: [YouraCloudComparisonEntry]
+}
+
+enum YouraCloudError: LocalizedError {
+    case invalidHost, invalidName, notConfigured, badResponse, rejected(Int), incompleteAcknowledgement, oversizedDay(String)
+    var errorDescription: String? {
+        switch self {
+        case .invalidHost: return "Enter a full HTTP or HTTPS host URL, without a username, password, query or fragment."
+        case .invalidName: return "Enter a name between 1 and 80 characters."
+        case .notConfigured: return "Save a host URL and your name in Settings first."
+        case .badResponse: return "The host did not return a valid Youra server response."
+        case .rejected(let code): return "Youra server returned HTTP \(code). Check the host URL and server status."
+        case .incompleteAcknowledgement: return "The server did not confirm every day. Your data will be retried on the next sync."
+        case .oversizedDay(let date): return "The saved record for \(date) is too large to upload in one request."
+        }
+    }
+}
+
+@MainActor final class YouraCloudSync: ObservableObject {
+    @Published var enabled: Bool
+    @Published var serverURL: String
+    @Published var displayName: String
+    @Published private(set) var syncing = false
+    @Published private(set) var status = "Sync is off."
+    @Published private(set) var lastSync: Date?
+    @Published private(set) var comparison: YouraCloudComparison?
+    @Published private(set) var loadingComparison = false
+    @Published private(set) var comparisonError: String?
+    let userID: UUID
+
+    private struct Configuration: Codable, Equatable {
+        var enabled: Bool
+        var host: String
+        var name: String
+    }
+    private struct Work {
+        let days: [PersonalDay]
+        let live: PersonalLiveSnapshot
+        let goals: PersonalGoals
+        let preferences: PersonalPreferences
+    }
+    private struct Profile: Encodable {
+        let name: String
+        let time_zone: String
+    }
+    private struct Batch: Encodable { let days: [YouraCloudDay] }
+    private struct Acknowledgement: Decodable { let accepted: Int }
+    private let defaults: UserDefaults
+    private let session: URLSession
+    private let maxBatchBytes: Int
+    private var configuration: Configuration
+    @Published private(set) var configurationRevision = 0
+    private var comparisonRevision = 0
+    private var pending: Work?
+    private static let prefix = "youra.cloud."
+
+    init(defaults: UserDefaults = .standard, session: URLSession = .shared,
+         maxBatchBytes: Int = 18 * 1024 * 1024) {
+        self.defaults = defaults
+        self.session = session
+        self.maxBatchBytes = min(maxBatchBytes, 18 * 1024 * 1024)
+        let config = defaults.data(forKey: Self.prefix + "configuration")
+            .flatMap { try? JSONDecoder().decode(Configuration.self, from: $0) }
+            ?? Configuration(enabled: false, host: "", name: "")
+        configuration = config
+        enabled = config.enabled
+        serverURL = config.host
+        displayName = config.name
+        if let existing = defaults.string(forKey: Self.prefix + "userID").flatMap(UUID.init(uuidString:)) {
+            userID = existing
+        } else {
+            let id = UUID()
+            userID = id
+            defaults.set(id.uuidString, forKey: Self.prefix + "userID")
+        }
+        lastSync = defaults.object(forKey: Self.prefix + "lastSync") as? Date
+        if config.enabled { status = "Ready to sync when this iPhone refreshes." }
+    }
+
+    /// Uses saved settings, so editing a host never silently sends data there.
+    var isConfigured: Bool {
+        (try? Self.validatedBaseURL(configuration.host)) != nil && !configuration.name.isEmpty
+    }
+
+    func saveConfiguration() throws {
+        let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        var host = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if enabled {
+            guard (1...80).contains(name.count) else { throw YouraCloudError.invalidName }
+            host = try Self.validatedBaseURL(host).absoluteString
+        } else if let normalized = try? Self.validatedBaseURL(host) {
+            host = normalized.absoluteString
+        }
+        let next = Configuration(enabled: enabled, host: host, name: name)
+        let encoded = try JSONEncoder().encode(next)
+        if next != configuration {
+            configurationRevision += 1
+            comparisonRevision += 1
+            comparison = nil
+            comparisonError = nil
+            loadingComparison = false
+            if next.host != configuration.host {
+                // A newly selected destination receives a full history on first sync.
+                defaults.removeObject(forKey: receiptKey(host: host))
+                defaults.removeObject(forKey: Self.prefix + "lastSync")
+                lastSync = nil
+            }
+        }
+        configuration = next
+        serverURL = host
+        displayName = name
+        defaults.set(encoded, forKey: Self.prefix + "configuration")
+        if !enabled { pending = nil }
+        status = enabled ? "Settings saved. Ready to sync." : "Sync is off."
+    }
+
+    /// Uploads changed days in bounded, idempotent batches. If a local refresh
+    /// arrives during an upload, the newest snapshot is processed afterward.
+    func sync(days: [PersonalDay], live: PersonalLiveSnapshot, goals: PersonalGoals,
+              preferences: PersonalPreferences, isDemo: Bool = false) async {
+        guard !isDemo, configuration.enabled else { return }
+        pending = Work(days: days, live: live, goals: goals, preferences: preferences)
+        guard !syncing else { return }
+        syncing = true
+        defer { syncing = false }
+        while let work = pending {
+            pending = nil
+            let config = configuration, revision = configurationRevision
+            do {
+                try await upload(work, configuration: config, revision: revision)
+            } catch {
+                guard revision == configurationRevision else { continue }
+                status = "Sync failed. \(error.localizedDescription) Saved data remains on this iPhone."
+                // Nothing is acknowledged after a failure. A future refresh retries.
+                pending = nil
+            }
+        }
+    }
+
+    private func upload(_ work: Work, configuration config: Configuration, revision: Int) async throws {
+        let base = try Self.validatedBaseURL(config.host)
+        guard (1...80).contains(config.name.count) else { throw YouraCloudError.invalidName }
+        let userPath = ["v1", "users", userID.uuidString.lowercased()]
+        status = "Connecting to your instance…"
+        let profileRequest = try request(base: base, path: userPath, method: "PUT",
+                                         body: Self.encoder().encode(Profile(name: config.name, time_zone: TimeZone.current.identifier)))
+        let profile: YouraCloudUser = try await send(profileRequest)
+        guard revision == configurationRevision, configuration.enabled else { return }
+        guard profile.id == userID else { throw YouraCloudError.badResponse }
+
+        let key = receiptKey(host: config.host)
+        var receipts = defaults.dictionary(forKey: key) as? [String: String] ?? [:]
+        let priorReceipts = receipts
+        let calendar = Calendar.current
+        let prepared = try await Task.detached(priority: .utility) {
+            let records = work.days.sorted { $0.date < $1.date }.map {
+                YouraCloudDay.make(day: $0, live: work.live, goals: work.goals,
+                                   preferences: work.preferences, calendar: calendar)
+            }
+            let encoder = Self.encoder()
+            let changed = try records.compactMap { record -> (record: YouraCloudDay, hash: String, bytes: Int)? in
+                let data = try encoder.encode(record)
+                let hash = Self.digest(data)
+                return priorReceipts[record.date] == hash ? nil : (record, hash, data.count)
+            }
+            return (count: records.count, changed: changed)
+        }.value
+        guard revision == configurationRevision, configuration.enabled else { return }
+        let changed = prepared.changed
+        var start = 0
+        while start < changed.count {
+            guard revision == configurationRevision, configuration.enabled else { return }
+            // Leave room for the envelope under the server's 20 MiB limit.
+            let byteLimit = maxBatchBytes
+            var end = start, bytes = 128
+            while end < changed.count, end - start < 31,
+                  bytes + changed[end].bytes < byteLimit {
+                bytes += changed[end].bytes
+                end += 1
+            }
+            guard end > start else { throw YouraCloudError.oversizedDay(changed[start].record.date) }
+            let batch = Array(changed[start..<end])
+            status = "Syncing days \(start + 1)–\(start + batch.count) of \(changed.count)…"
+            let body = try await Task.detached(priority: .utility) {
+                try Self.encoder().encode(Batch(days: batch.map(\.record)))
+            }.value
+            guard revision == configurationRevision, configuration.enabled else { return }
+            let req = try request(base: base, path: userPath + ["days"], method: "POST",
+                                  body: body)
+            let acknowledgement: Acknowledgement = try await send(req)
+            guard revision == configurationRevision, configuration.enabled else { return }
+            guard acknowledgement.accepted == batch.count else { throw YouraCloudError.incompleteAcknowledgement }
+            for item in batch { receipts[item.record.date] = item.hash }
+            defaults.set(receipts, forKey: key)
+            start = end
+        }
+        guard revision == configurationRevision, configuration.enabled else { return }
+        lastSync = Date()
+        defaults.set(lastSync, forKey: Self.prefix + "lastSync")
+        status = prepared.count == 0 ? "Connected. No saved days to upload yet." :
+            (changed.isEmpty ? "Up to date." : "Synced \(changed.count) day\(changed.count == 1 ? "" : "s").")
+    }
+
+    func loadComparison(date: Date) async {
+        comparisonRevision += 1
+        let revision = comparisonRevision, configRevision = configurationRevision
+        comparison = nil
+        comparisonError = nil
+        loadingComparison = true
+        defer { if revision == comparisonRevision { loadingComparison = false } }
+        do {
+            guard isConfigured else { throw YouraCloudError.notConfigured }
+            let base = try Self.validatedBaseURL(configuration.host)
+            let key = Self.dateKey(date)
+            var req = try request(base: base, path: ["v1", "comparison"], method: "GET", body: nil)
+            var parts = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)!
+            parts.queryItems = [URLQueryItem(name: "date", value: key)]
+            req.url = parts.url
+            let value: YouraCloudComparison = try await send(req)
+            guard revision == comparisonRevision, configRevision == configurationRevision else { return }
+            guard value.date == key else { throw YouraCloudError.badResponse }
+            comparison = value
+        } catch {
+            guard revision == comparisonRevision, configRevision == configurationRevision else { return }
+            comparisonError = error.localizedDescription
+        }
+    }
+
+    nonisolated static func validatedBaseURL(_ raw: String) throws -> URL {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !text.contains(where: { $0.isWhitespace }),
+              var components = URLComponents(string: text),
+              let scheme = components.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = components.host, !host.isEmpty,
+              components.user == nil, components.password == nil,
+              components.query == nil, components.fragment == nil,
+              components.port.map({ (1...65535).contains($0) }) ?? true else {
+            throw YouraCloudError.invalidHost
+        }
+        components.scheme = scheme
+        components.host = host.lowercased()
+        while components.path.hasSuffix("/") { components.path.removeLast() }
+        guard let url = components.url else { throw YouraCloudError.invalidHost }
+        return url
+    }
+
+    nonisolated static func dateKey(_ date: Date, calendar: Calendar = .current) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: date)
+    }
+
+    private func request(base: URL, path: [String], method: String, body: Data?) throws -> URLRequest {
+        let url = path.reduce(base) { $0.appendingPathComponent($1) }
+        var req = URLRequest(url: url, timeoutInterval: 30)
+        req.httpMethod = method
+        req.httpBody = body
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if body != nil { req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+        return req
+    }
+
+    private func send<Response: Decodable>(_ request: URLRequest) async throws -> Response {
+        let (data, response) = try await session.data(for: request)
+        guard let response = response as? HTTPURLResponse else { throw YouraCloudError.badResponse }
+        guard (200...299).contains(response.statusCode) else { throw YouraCloudError.rejected(response.statusCode) }
+        do { return try Self.decoder().decode(Response.self, from: data) }
+        catch { throw YouraCloudError.badResponse }
+    }
+
+    private func receiptKey(host: String) -> String {
+        Self.prefix + "receipts." + Self.digest(Data((host + "|" + userID.uuidString).utf8))
+    }
+    nonisolated private static func digest(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+    nonisolated static func encoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        return encoder
+    }
+    nonisolated static func decoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let value = try decoder.singleValueContainer().decode(String.self)
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = formatter.date(from: value) { return date }
+            formatter.formatOptions = [.withInternetDateTime]
+            if let date = formatter.date(from: value) { return date }
+            throw DecodingError.dataCorruptedError(in: try decoder.singleValueContainer(), debugDescription: "Invalid ISO 8601 date")
+        }
+        return decoder
+    }
+}
