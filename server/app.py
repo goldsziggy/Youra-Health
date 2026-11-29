@@ -1,9 +1,10 @@
-"""Youra's small, trusted-instance PostgreSQL sync API."""
+"""Youra's small, trusted-instance SQLite sync API."""
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import date, datetime
 import json
 import os
+import sqlite3
 from pathlib import Path
 from typing import Annotated, Any
 from uuid import UUID
@@ -12,9 +13,6 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-import psycopg
-from psycopg.rows import dict_row
-from psycopg.types.json import Jsonb
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 
 
@@ -131,14 +129,34 @@ class BodyLimit:
         await self.app(scope, replay, send)
 
 
+def database_path() -> Path:
+    return Path(os.environ.get("SQLITE_PATH", "/data/youra.sqlite3"))
+
+
+@contextmanager
 def connect():
-    return psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row, connect_timeout=10)
+    # One connection per request: concurrent phones wait briefly for the writer.
+    # sqlite3's own context manager commits/rolls back but does not close the file.
+    conn = sqlite3.connect(database_path(), timeout=10)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
+
+def initialize_database():
+    database_path().parent.mkdir(parents=True, exist_ok=True)
+    with connect() as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.executescript(Path(__file__).with_name("schema.sql").read_text())
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    with connect() as conn:
-        conn.execute(Path(__file__).with_name("schema.sql").read_text())
+    initialize_database()
     yield
 
 
@@ -154,40 +172,41 @@ def invalid_request(request: Request, error: RequestValidationError):
     ]})
 
 
-@app.exception_handler(psycopg.OperationalError)
-def unavailable_database(request: Request, error: psycopg.OperationalError):
+@app.exception_handler(sqlite3.OperationalError)
+def unavailable_database(request: Request, error: sqlite3.OperationalError):
     return JSONResponse(status_code=503, content={"detail": "Database unavailable; retry sync later"})
 
 
 @app.get("/healthz")
 def health():
     with connect() as conn:
-        conn.execute("SELECT 1")
+        conn.execute("SELECT 1 FROM users LIMIT 1")
     return {"status": "ok"}
 
 
 @app.put("/v1/users/{user_id}", response_model=User)
 def save_profile(user_id: UUID, profile: ProfileInput):
     with connect() as conn:
-        return conn.execute(
-            """INSERT INTO users (id, name, time_zone) VALUES (%s, %s, %s)
+        return dict(conn.execute(
+            """INSERT INTO users (id, name, time_zone) VALUES (?, ?, ?)
                ON CONFLICT (id) DO UPDATE SET
-                   name = EXCLUDED.name, time_zone = EXCLUDED.time_zone, updated_at = now()
+                   name = excluded.name, time_zone = excluded.time_zone,
+                   updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                RETURNING id, name, time_zone, updated_at""",
-            (user_id, profile.name, profile.time_zone),
-        ).fetchone()
+            (str(user_id), profile.name, profile.time_zone),
+        ).fetchone())
 
 
 @app.get("/v1/users")
 def list_users():
     with connect() as conn:
-        return {"users": conn.execute(
+        return {"users": [dict(row) for row in conn.execute(
             "SELECT id, name, time_zone, updated_at FROM users ORDER BY lower(name), id"
-        ).fetchall()}
+        ).fetchall()]}
 
 
 def require_user(conn, user_id: UUID):
-    if not conn.execute("SELECT 1 FROM users WHERE id = %s", (user_id,)).fetchone():
+    if not conn.execute("SELECT 1 FROM users WHERE id = ?", (str(user_id),)).fetchone():
         raise HTTPException(404, "User not found; save the profile before syncing")
 
 
@@ -195,13 +214,14 @@ def require_user(conn, user_id: UUID):
 def save_days(user_id: UUID, batch: DayBatch):
     with connect() as conn:
         require_user(conn, user_id)
-        with conn.cursor() as cursor:
-            cursor.executemany(
-                """INSERT INTO days (user_id, wake_date, record) VALUES (%s, %s, %s)
-                   ON CONFLICT (user_id, wake_date) DO UPDATE SET
-                       record = EXCLUDED.record, updated_at = now()""",
-                [(user_id, day.date, Jsonb(day.model_dump(mode="json"))) for day in batch.days],
-            )
+        conn.executemany(
+            """INSERT INTO days (user_id, wake_date, record) VALUES (?, ?, ?)
+               ON CONFLICT (user_id, wake_date) DO UPDATE SET
+                   record = excluded.record,
+                   updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')""",
+            [(str(user_id), day.date.isoformat(), json.dumps(day.model_dump(mode="json"), allow_nan=False))
+             for day in batch.days],
+        )
     return {"accepted": len(batch.days)}
 
 
@@ -209,14 +229,15 @@ def save_days(user_id: UUID, batch: DayBatch):
 def comparison(date: Annotated[WakeDate, Query()]):
     with connect() as conn:
         rows = conn.execute(
-            """SELECT u.id, u.name, u.time_zone, u.updated_at, d.record - 'payload' AS record
-               FROM users u LEFT JOIN days d ON d.user_id = u.id AND d.wake_date = %s
+            """SELECT u.id, u.name, u.time_zone, u.updated_at,
+                      json_remove(d.record, '$.payload') AS record
+               FROM users u LEFT JOIN days d ON d.user_id = u.id AND d.wake_date = ?
                ORDER BY lower(u.name), u.id""",
-            (date,),
+            (date.isoformat(),),
         ).fetchall()
     return {"date": date.isoformat(), "users": [
         {"user": {key: row[key] for key in ("id", "name", "time_zone", "updated_at")},
-         "day": row["record"]} for row in rows
+         "day": json.loads(row["record"]) if row["record"] is not None else None} for row in rows
     ]}
 
 
@@ -232,7 +253,7 @@ def read_days(
         require_user(conn, user_id)
         rows = conn.execute(
             """SELECT record FROM days
-               WHERE user_id = %s AND wake_date BETWEEN %s AND %s ORDER BY wake_date""",
-            (user_id, from_date, to_date),
+               WHERE user_id = ? AND wake_date BETWEEN ? AND ? ORDER BY wake_date""",
+            (str(user_id), from_date.isoformat(), to_date.isoformat()),
         ).fetchall()
-    return {"days": [row["record"] for row in rows]}
+    return {"days": [json.loads(row["record"]) for row in rows]}

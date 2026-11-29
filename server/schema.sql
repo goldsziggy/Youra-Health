@@ -1,15 +1,15 @@
 CREATE TABLE IF NOT EXISTS users (
-    id uuid PRIMARY KEY,
-    name text NOT NULL CHECK (length(btrim(name)) BETWEEN 1 AND 80),
+    id text PRIMARY KEY NOT NULL,
+    name text NOT NULL CHECK (length(trim(name)) BETWEEN 1 AND 80),
     time_zone text NOT NULL,
-    updated_at timestamptz NOT NULL DEFAULT now()
+    updated_at text NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
 CREATE TABLE IF NOT EXISTS days (
-    user_id uuid NOT NULL REFERENCES users(id),
-    wake_date date NOT NULL,
-    record jsonb NOT NULL CHECK (jsonb_typeof(record) = 'object'),
-    updated_at timestamptz NOT NULL DEFAULT now(),
+    user_id text NOT NULL REFERENCES users(id),
+    wake_date text NOT NULL,
+    record text NOT NULL CHECK (json_valid(record) AND json_type(record) = 'object'),
+    updated_at text NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     PRIMARY KEY (user_id, wake_date)
 );
 

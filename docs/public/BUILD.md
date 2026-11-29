@@ -32,7 +32,7 @@ enabled. Provisioning must support HealthKit; a free Apple Personal Team may not
 support the required capabilities. This project's lack of an Oura membership does
 not remove Apple's code-signing requirements.
 
-For shared PostgreSQL history, follow [instance sync setup](SYNC.md). Each phone
+For shared SQLite-backed history, follow [instance sync setup](SYNC.md). Each phone
 uses its own name and identity, with the same host URL. No additional Apple cloud
 capability is needed. The app permits HTTP for private hosts; use HTTPS when
 connecting through a remote reverse proxy.

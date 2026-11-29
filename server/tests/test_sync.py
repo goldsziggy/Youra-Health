@@ -1,4 +1,4 @@
-"""Integration checks against a running API backed by real PostgreSQL.
+"""Integration checks against a running API backed by a persistent SQLite file.
 
 Run only against a disposable instance: these tests deliberately add synthetic users.
 """
@@ -16,7 +16,7 @@ import pytest
 def client():
     base_url = os.environ.get("YOURA_TEST_BASE_URL")
     if not base_url:
-        pytest.fail("Set YOURA_TEST_BASE_URL to a disposable PostgreSQL-backed test instance")
+        pytest.fail("Set YOURA_TEST_BASE_URL to a disposable SQLite-backed test instance")
     with httpx.Client(base_url=base_url.rstrip("/"), timeout=30) as value:
         value.get("/healthz").raise_for_status()
         yield value

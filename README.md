@@ -2,7 +2,7 @@
 
 Your ring. Your watch. Your data.
 
-This fork adds optional private PostgreSQL sync and a **Compare** tab. Set your
+This fork adds optional private SQLite-backed sync and a **Compare** tab. Set your
 name and host URL in **Settings → Instance sync**, enable syncing, and use the same
 host on each person's phone. Each installation keeps its own identity; changing
 a name does not merge or overwrite another person's history.
@@ -10,8 +10,8 @@ a name does not merge or overwrite another person's history.
 Sync preserves saved daily measurements, sleep records and Youra scores, including
 sleep stages and overnight heart-rate/HRV series when present. The comparison
 screen aligns people by local wake-up date and keeps missing values unavailable.
-The API and PostgreSQL run in Docker. No app accounts or passwords are required:
-use a trusted private network or VPN.
+One Docker container runs the API and stores SQLite in a persistent volume.
+No app accounts or passwords are required: use a trusted private network or VPN.
 
 See [private instance setup](docs/public/SYNC.md) and [server deployment](server/README.md).
 Upstream: [ytolba/Youra-Health](https://github.com/ytolba/Youra-Health).

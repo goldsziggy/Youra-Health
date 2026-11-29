@@ -1,30 +1,35 @@
 # Private instance sync
 
-Connect each person's Youra installation to one PostgreSQL-backed server to keep
+Connect each person's Youra installation to one SQLite-backed server to keep
 daily history and compare nights. Each phone has a stable, generated user ID and
 an editable display name. Names need not be unique; they are not account keys.
 
 ## Server
 
-Use the [Docker deployment guide](../../server/README.md). The stack is a small
-HTTP API plus PostgreSQL 17. The app never connects directly to PostgreSQL.
+Use the [Docker deployment guide](../../server/README.md). A single
+Docker container runs the HTTP API and keeps SQLite at `/data/youra.sqlite3`.
+The `youra_sqlite_data` named volume mounts at `/data` and survives container
+recreation. The app communicates with the API, not the database file.
 
 The API image is `ghcr.io/goldsziggy/youra-health-server:latest`. The repository's
-Private sync server workflow tests against PostgreSQL before publishing amd64
+Private sync server workflow tests against SQLite before publishing amd64
 and arm64 images. You can also build it locally with Docker Compose.
 
 This is a deliberately trusted instance: no login, password reset, invitations,
 or per-user access controls. Anyone who can reach it can read and change shared
 data. Keep access within your LAN/VPN, or put your own access control in front of
-it. PostgreSQL is not exposed on a host port. Use HTTPS for a remote host; HTTP is
+it. Only the API has a network port. Use HTTPS for a remote host; HTTP is
 supported for private installations. There is no built-in certificate bypass.
+
+For an upgrade from the earlier PostgreSQL version, see the deployment guide’s
+[migration notes](../../server/README.md#switching-from-the-postgresql-version).
 
 ## Each iPhone
 
 1. Open **Settings → Instance sync**.
 2. Enter your name and the API's **host URL**, for example
    `http://192.168.1.50:8080` or `https://youra.example.com`. Use the API base URL,
-   not a PostgreSQL connection string or a `/v1/comparison` endpoint.
+   not a database file path or a `/v1/comparison` endpoint.
 3. Enable **Sync to my server** and choose **Save & sync now**.
 4. Repeat on the other phones with their own names and the same host.
 5. Open **Compare** and select a wake-up date. Pull to refresh after another

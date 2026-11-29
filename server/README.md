@@ -1,6 +1,6 @@
 # Youra private sync server
 
-Store Youra's daily history in PostgreSQL and compare people using the same instance.
+Store Youra's daily history in SQLite and compare people using the same instance.
 Each iPhone has a stable user ID and an editable name. Renaming a person does not
 create another history; two people may share a name without overwriting each other.
 The iPhone chooses the server URL in Youra's sync settings.
@@ -15,21 +15,30 @@ From this directory:
 
 ```sh
 cp .env.example .env
-openssl rand -hex 24
-# Put that value in POSTGRES_PASSWORD in .env.
-docker compose up --build -d
+docker compose pull api
+docker compose up -d --no-build
 curl http://127.0.0.1:8080/healthz
 ```
 
-Compose builds `ghcr.io/goldsziggy/youra-health-server:latest` locally and runs it
-alongside `postgres:17-alpine`. After an image has been published by this fork's
-workflow, deployment can instead use `docker compose pull api` followed by
-`docker compose up -d --no-build`. Set `YOURA_IMAGE` to a specific published tag
-to pin a deployment.
+This runs one container using `ghcr.io/goldsziggy/youra-health-server:latest`.
+To build from this checkout instead, use `docker compose up --build -d`.
+Set `YOURA_IMAGE` to a specific published tag to pin a deployment.
 
-PostgreSQL persists in the `youra_data` Docker volume. It has no published port.
-Ordinary `docker compose down` preserves this volume; `down -v` deletes it.
-Schema creation runs automatically when the API starts.
+SQLite is stored at `/data/youra.sqlite3`. Compose mounts the named volume
+`youra_sqlite_data` at `/data`; Docker prefixes the volume name with the Compose
+project name, normally `youra_youra_sqlite_data`. Container updates, restarts and
+ordinary `docker compose down` preserve this volume. `down -v` deletes it.
+Schema creation runs automatically when the API starts. No separate database
+container or database password is needed.
+
+For a new standalone installation, mount a named volume at the same data path:
+
+```sh
+docker run -d --name youra-sync --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 \
+  -v youra_sqlite_data:/data \
+  ghcr.io/goldsziggy/youra-health-server:latest
+```
 
 The default API binding is `127.0.0.1:8080` for use behind a reverse proxy. To
 connect directly from phones on your private LAN, set `YOURA_BIND` to your server's
@@ -42,30 +51,62 @@ Both phones must use the same server instance to appear in Compare. Empty days
 stay empty rather than becoming a score of zero. Names and sleep goals are shown
 with the scores so differing personal goals remain visible.
 
-## Use an existing PostgreSQL database
+## Bind mount a host directory
 
-The API only needs `DATABASE_URL`; no TimescaleDB extension is required. Create an
-empty database, give its connection role permission to create tables, and run:
+To keep the SQLite files in a chosen host directory, replace the named-volume
+mount with `-v /absolute/path/youra-data:/data` when running the container. The
+container runs as UID/GID `10001:10001`, so the directory must be writable by that
+user. For example, on a Linux server:
 
 ```sh
-docker build -t youra-sync:local .
+sudo mkdir -p /srv/youra-data
+sudo chown 10001:10001 /srv/youra-data
 docker run -d --name youra-sync --restart unless-stopped \
   -p 127.0.0.1:8080:8080 \
-  -e DATABASE_URL='postgresql://USER:PASSWORD@HOST:5432/youra?sslmode=require' \
-  youra-sync:local
+  -v /srv/youra-data:/data \
+  ghcr.io/goldsziggy/youra-health-server:latest
 ```
 
-The API does not log request bodies. Its only runtime configuration is the database
-URL; Compose additionally supports `POSTGRES_PASSWORD`, `YOURA_BIND`, `YOURA_PORT`
-and `YOURA_IMAGE`.
+With Compose, change the API volume line to `/srv/youra-data:/data` instead.
+Mount the whole directory, not only the database file: SQLite may also create
+`youra.sqlite3-wal` and `youra.sqlite3-shm` files. Use local disk storage with normal
+file-locking support. Run one API container per database file.
+
+The API does not log request bodies. Its database path is configured with
+`SQLITE_PATH` (default `/data/youra.sqlite3`); a custom path must stay inside a
+persistent writable mount. Compose also supports `YOURA_BIND`, `YOURA_PORT` and
+`YOURA_IMAGE`. `DATABASE_URL` and `POSTGRES_PASSWORD` are no longer used.
+
+## Switching from the PostgreSQL version
+
+The SQLite server creates a new database; it does not convert PostgreSQL data.
+The new `youra_sqlite_data` volume is separate from the former `youra_data` volume.
+Keep the old PostgreSQL volume and any backups until you have verified the new
+instance. Do not mount a PostgreSQL data directory at `/data`.
+
+Each phone can upload its saved daily history into the new instance. If you keep
+the same host URL, the existing app remembers previously acknowledged uploads,
+so **Save & sync now** alone will skip unchanged history. To replay it:
+
+1. Turn off **Sync to my server** in the app.
+2. Temporarily enter `http://127.0.0.1:1` as the host and tap **Save settings**
+   while sync remains off. No data is sent to that temporary address.
+3. Restore your real server URL, enable sync, and choose **Save & sync now**.
+4. Repeat on each phone and verify its historical dates in **Compare**.
+
+Changing the saved host clears its upload receipts without changing the phone's
+user ID. Only history still saved on the phone can be uploaded this way; retain
+PostgreSQL for any records that exist only in the old server archive. The
+[previous PostgreSQL deployment](https://github.com/goldsziggy/Youra-Health/tree/148946995e65ab2c6c717cfa399ca2fe936e2527/server)
+uses image `ghcr.io/goldsziggy/youra-health-server:148946995e65ab2c6c717cfa399ca2fe936e2527`.
 
 ## What is synchronized
 
 The phone uploads daily measurements, sleep records (including available stage,
 heart-rate and HRV samples), workouts and calculated Youra score summaries. The
-`payload` JSONB retains the supplied full daily record plus its goals and source
-preferences. Summary fields are also stored in the same JSONB record and can be
-queried directly, for example `record->>'sleep_score'`.
+`payload` retains the supplied full daily record plus its goals and source
+preferences. Records are stored as JSON text in SQLite; summary fields can be
+queried with functions such as `json_extract(record, '$.sleep_score')`.
 
 This archives the app's daily data, not a complete iPhone backup. Bluetooth pairing
 keys, raw ring transport/database files, microphone recordings and Hermes secrets
@@ -88,7 +129,7 @@ Interactive API documentation is available at `/docs`.
 
 | Method | Path | Result |
 | --- | --- | --- |
-| GET | `/healthz` | Checks API and PostgreSQL availability |
+| GET | `/healthz` | Checks API and SQLite availability |
 | PUT | `/v1/users/{uuid}` | Create/rename a profile with `{ "name": "Alex", "time_zone": "America/Chicago" }` |
 | GET | `/v1/users` | `{ "users": [...] }`, ordered by name |
 | POST | `/v1/users/{uuid}/days` | Upload `{ "days": [...] }`; returns `{ "accepted": 2 }` |
@@ -104,36 +145,39 @@ and `payload` object. Optional fields are `sleep_score`, `activity_score`,
 `steps`, `active_energy` and `sleep_source`. Missing optional fields become null.
 Scores are integers from 0 to 100. Use `youra-goals-v1` for the current app formula.
 
-## Back up PostgreSQL
+## Back up SQLite
+
+Use SQLite's online backup API to create a consistent snapshot while the server
+is running, then copy that snapshot out of the container:
 
 ```sh
-docker compose exec -T db pg_dump -U youra -d youra -Fc > youra.dump
+docker compose exec -T api python -c "import os, sqlite3; source = sqlite3.connect(os.environ.get('SQLITE_PATH', '/data/youra.sqlite3')); target = sqlite3.connect('/tmp/youra-backup.sqlite3'); source.backup(target); target.close(); source.close()"
+docker compose cp api:/tmp/youra-backup.sqlite3 ./youra-backup.sqlite3
 ```
 
-Restore into an empty database after stopping the API:
-
-```sh
-docker compose stop api
-docker compose exec -T db pg_restore -U youra -d youra < youra.dump
-docker compose start api
-```
-
-The dump includes names and health records. Store it with your private backups.
+Do not copy only the live database file while the API is running: committed data
+may still be in its WAL file. To restore, stop the API, place the snapshot as
+`youra.sqlite3` in a fresh data directory or volume, ensure UID `10001` can write
+the directory and file, and start the API with that mount. Keep the former data
+volume until the restore is verified. The backup includes names and health
+records, so store it with your private backups.
 
 ## Integration tests
 
-Tests add synthetic users to a disposable instance backed by real PostgreSQL.
+Tests add synthetic users to a disposable instance backed by a real SQLite file.
 They cover two-user isolation, profile renaming, identical-date updates, retry
 idempotency, full payload preservation, missing data, date boundaries, invalid
-batch atomicity and request limits.
+batch atomicity and request limits. Storage tests also exercise rollback and
+simultaneous phone uploads. The separate persistence check recreates the API
+container and verifies that the mounted database retains its profile and history.
 
 ```sh
-POSTGRES_PASSWORD=youra-local-test-db-password YOURA_PORT=18080 \
-  docker compose -p youra-test up --build -d --wait
+YOURA_PORT=18080 docker compose -p youra-sqlite-test up --build -d --wait
 python3 -m venv .venv
 .venv/bin/pip install -r requirements-dev.txt
 YOURA_TEST_BASE_URL=http://127.0.0.1:18080 .venv/bin/pytest -q
+YOURA_TEST_BASE_URL=http://127.0.0.1:18080 YOURA_PORT=18080 \
+  .venv/bin/python tests/check_persistence.py --project youra-sqlite-test
 # Remove only this disposable test instance and its synthetic records:
-POSTGRES_PASSWORD=youra-local-test-db-password YOURA_PORT=18080 \
-  docker compose -p youra-test down -v
+YOURA_PORT=18080 docker compose -p youra-sqlite-test down -v
 ```
