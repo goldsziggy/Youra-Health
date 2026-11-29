@@ -67,7 +67,6 @@ import UniformTypeIdentifiers
         health.onChange = { [weak self] in
             Task { @MainActor in self?.scheduleRefresh(healthUpdate: true) }
         }
-        Task { await syncCloud() }
     }
     private func scheduleRefresh(healthUpdate: Bool = false) {
         scheduled?.cancel()
@@ -242,6 +241,7 @@ struct PersonalDashboard: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model = PersonalDashboardModel()
     @StateObject private var ring = RingSync()
+    @StateObject private var foregroundSync = YouraForegroundSync()
     @State private var starting = true
     @State private var foregroundRefreshing = false
     @State private var lastForegroundRefresh: Date?
@@ -257,7 +257,7 @@ struct PersonalDashboard: View {
                 if model.isDemo {
                     ContentUnavailableView("Instance sync is off in Demo", systemImage: "person.2", description: Text("Demo records never upload and this preview does not read your private server."))
                 } else {
-                    YouraComparisonView(cloud: model.cloud, openSettings: { tab = 3 })
+                    YouraComparisonView(cloud: model.cloud, syncNow: { await model.syncCloud() }, openSettings: { tab = 3 })
                 }
             }.tabItem { Label("Compare", systemImage: "person.2") }.tag(4)
             PersonalRing(model: model, ring: ring).tabItem { Label("Ring", systemImage: "circle.circle") }.tag(2)
@@ -279,6 +279,7 @@ struct PersonalDashboard: View {
             #endif
             await model.start(context: context)
             starting = false
+            updateCloudSync()
             #if DEBUG
             if model.isDemo && ProcessInfo.processInfo.arguments.contains("--preview-sleep-settings") { tab = 3 }
             #endif
@@ -293,7 +294,15 @@ struct PersonalDashboard: View {
             await refreshForeground(force: true)
         }
         .onChange(of: scenePhase) { _, phase in
+            updateCloudSync()
             if phase == .active && !starting { Task { await refreshForeground() } }
+        }
+        .onDisappear { foregroundSync.stop() }
+    }
+    private func updateCloudSync() {
+        let model = model
+        foregroundSync.setActive(scenePhase == .active && !starting && !model.isDemo) {
+            await model.syncCloud()
         }
     }
     private var loadingMessage: String {

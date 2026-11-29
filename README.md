@@ -7,6 +7,11 @@ name and host URL in **Settings → Instance sync**, enable syncing, and use the
 host on each person's phone. Each installation keeps its own identity; changing
 a name does not merge or overwrite another person's history.
 
+With sync enabled, saved phone history uploads on app opening and every five
+minutes while active, as well as after data refreshes. **Compare → Sync now**
+uploads manually and refreshes shared nights. Periodic syncing pauses when you
+leave the app.
+
 Sync preserves saved daily measurements, sleep records and Youra scores, including
 sleep stages and overnight heart-rate/HRV series when present. The comparison
 screen aligns people by local wake-up date and keeps missing values unavailable.

@@ -157,6 +157,8 @@ enum YouraCloudError: LocalizedError {
         (try? Self.validatedBaseURL(configuration.host)) != nil && !configuration.name.isEmpty
     }
 
+    var isSyncEnabled: Bool { configuration.enabled && isConfigured }
+
     func saveConfiguration() throws {
         let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         var host = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)

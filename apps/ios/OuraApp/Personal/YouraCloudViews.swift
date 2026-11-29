@@ -69,7 +69,7 @@ struct YouraCloudSettingsSection: View {
         } header: {
             Text("Instance sync")
         } footer: {
-            Text("Use the same host on each phone and a name for each person. Everyone on this private instance can see synced measurements and scores. Save name or host changes to apply them. Sync runs after a refresh while Youra is open.")
+            Text("Use the same host on each phone and a name for each person. Everyone on this private instance can see synced measurements and scores. Save name or host changes to apply them. Saved data syncs on app open, every 5 minutes while active, and after a data refresh. Use Sync now in Compare whenever you need it.")
         }
         .id("cloud-sync-settings")
     }
@@ -95,9 +95,11 @@ struct YouraCloudSettingsSection: View {
 /// A date-aligned view of the people who have connected to the same instance.
 struct YouraComparisonView: View {
     @ObservedObject var cloud: YouraCloudSync
+    let syncNow: () async -> Void
     let openSettings: () -> Void
     @State private var selectedDate = Calendar.current.startOfDay(for: Date())
     @State private var isVisible = false
+    @State private var syncRequested = false
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.scenePhase) private var scenePhase
 
@@ -124,10 +126,15 @@ struct YouraComparisonView: View {
                 }
             }
             .task(id: requestIdentity) { await refresh() }
+            .onChange(of: cloud.lastSync) { _, _ in
+                // Manual sync refreshes once after the upload finishes. Date and
+                // host changes still load independently while that request runs.
+                if isVisible, !syncRequested { Task { await refresh() } }
+            }
             .onAppear { isVisible = true }
             .onDisappear { isVisible = false }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active, isVisible, !cloud.loadingComparison {
+                if phase == .active, isVisible, !cloud.loadingComparison, !syncRequested {
                     Task { await refresh() }
                 }
             }
@@ -162,6 +169,42 @@ struct YouraComparisonView: View {
             } footer: {
                 Text("Each night belongs to the date that person woke up, in their own time zone.")
             }
+
+            Section("Server sync") {
+                Button(action: syncSavedData) {
+                    HStack(spacing: 10) {
+                        if syncRequested || cloud.syncing {
+                            ProgressView()
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                        }
+                        Text(syncRequested || cloud.syncing ? "Syncing…" : "Sync now")
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .disabled(syncRequested || cloud.syncing || !cloud.isSyncEnabled)
+                .accessibilityLabel("Sync now")
+                .accessibilityHint("Upload saved phone data to your server, then refresh shared nights.")
+                .accessibilityIdentifier("comparison-sync-now")
+
+                if !cloud.isSyncEnabled {
+                    Label("Sync is off", systemImage: "pause.circle")
+                        .foregroundStyle(.secondary)
+                } else if syncRequested || cloud.syncing {
+                    ProgressView("Syncing saved phone data…")
+                } else if !cloud.status.isEmpty {
+                    Text(cloud.status)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                if let lastSync = cloud.lastSync {
+                    LabeledContent("Last successful sync", value: lastSync.formatted(date: .abbreviated, time: .shortened))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityIdentifier("comparison-sync-status")
 
             if cloud.loadingComparison {
                 Section { ProgressView("Loading shared nights…").frame(maxWidth: .infinity, alignment: .center) }
@@ -285,7 +328,7 @@ struct YouraComparisonView: View {
     }
 
     private var requestIdentity: String {
-        "\(cloud.configurationRevision)|\(cloud.lastSync?.timeIntervalSinceReferenceDate.description ?? "never")|\(dateKey)"
+        "\(cloud.configurationRevision)|\(dateKey)"
     }
 
     private var currentComparison: YouraCloudComparison? {
@@ -296,6 +339,16 @@ struct YouraComparisonView: View {
     private func refresh() async {
         guard cloud.isConfigured else { return }
         await cloud.loadComparison(date: selectedDate)
+    }
+
+    private func syncSavedData() {
+        guard cloud.isSyncEnabled, !cloud.syncing, !syncRequested else { return }
+        syncRequested = true
+        Task {
+            await syncNow()
+            await refresh()
+            syncRequested = false
+        }
     }
 
     private func moveDate(by days: Int) {

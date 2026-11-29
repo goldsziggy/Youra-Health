@@ -34,6 +34,9 @@ For an upgrade from the earlier PostgreSQL version, see the deployment guide’s
 4. Repeat on the other phones with their own names and the same host.
 5. Open **Compare** and select a wake-up date. Pull to refresh after another
    person syncs. People with no records for that date remain visible.
+6. Tap **Sync now** in Compare to upload your saved phone data and refresh the
+   shared results. It uses your saved server settings; save any edits in Settings
+   first. Ring downloads remain available through **Ring → Sync ring**.
 
 The same phone keeps its ID when renamed. Changing host uploads its saved history
 to the new instance. Disabling sync stops future uploads; it does not erase the
@@ -42,8 +45,12 @@ the installation's preferences are restored from a device backup.
 
 ## Data and timing
 
-Sync runs while the app is open, after data refresh and score-goal changes. There
-is no promise of unattended background syncing. Failed uploads remain eligible
+Sync runs whenever the app opens or returns to the foreground, then every five
+minutes while active. It also runs after data refresh and score-goal changes.
+Periodic sync uploads saved phone history; the existing ring sync on app opening
+downloads new Bluetooth records separately. Leaving the app stops the periodic
+timer; an upload already in progress may finish. There is no promise of unattended
+background syncing. Failed uploads remain eligible
 for retry; unchanged acknowledged days are skipped and changed days replace the
 same person's existing record for that date. The first sync includes saved history.
 
