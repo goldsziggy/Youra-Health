@@ -15,8 +15,9 @@ for path in root.rglob("*"):
     relative = path.relative_to(root)
     if (any(part in {"target", ".git", "local", "captures", "exports", "xcuserdata"} for part in relative.parts)
             or "Signing.local" in path.name
-            or path.suffix.lower() in {".db", ".sqlite", ".hex", ".key", ".p12", ".cer", ".mobileprovision", ".log", ".zip"}
-            or path.name in {"oura-history.json", "profile.json", "feature_modes.json"}):
+            or path.suffix.lower() in {".db", ".sqlite", ".sqlite3", ".hex", ".key", ".p12", ".cer", ".mobileprovision", ".log", ".zip"}
+            or ".sqlite3-" in path.name.lower()
+            or path.name in {".env", "oura-history.json", "profile.json", "feature_modes.json"}):
         bad.append((path, "private/build artifact"))
         continue
     if path.suffix.lower() in {".swift", ".toml", ".yml", ".xcconfig", ".md", ".sh", ".py", ".plist", ".json", ".c", ".h"}:

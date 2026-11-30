@@ -9,9 +9,18 @@ private final class CloudMockState {
     var acceptedOverride: Int?
     var comparisonBody: Data?
     var comparisonStatus = 200
+    var holdComparison = false
+    var holdComparisonStarted: XCTestExpectation?
     var holdFirstUpload: XCTestExpectation?
     var releaseUpload: DispatchSemaphore?
     var requests: [Captured] { lock.lock(); defer { lock.unlock() }; return stored }
+
+    func shouldDelayComparison() -> XCTestExpectation? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard holdComparison else { return nil }
+        return holdComparisonStarted
+    }
 
     func response(_ request: URLRequest, body: Data) -> (Int, Data) {
         let captured = Captured(method: request.httpMethod ?? "GET", url: request.url!, body: body)
@@ -50,10 +59,21 @@ private final class CloudMockState {
 private final class CloudMockProtocol: URLProtocol {
     static let lock = NSLock()
     static var state = CloudMockState()
+    private var delayedWork: DispatchWorkItem?
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         Self.lock.lock(); let state = Self.state; Self.lock.unlock()
+        if (request.httpMethod ?? "GET") == "GET", let started = state.shouldDelayComparison() {
+            started.fulfill()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+            }
+            delayedWork = work
+            DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: work)
+            return
+        }
         var body = request.httpBody ?? Data()
         if let stream = request.httpBodyStream {
             stream.open()
@@ -72,7 +92,10 @@ private final class CloudMockProtocol: URLProtocol {
         client?.urlProtocol(self, didLoad: result.1)
         client?.urlProtocolDidFinishLoading(self)
     }
-    override func stopLoading() {}
+    override func stopLoading() {
+        delayedWork?.cancel()
+        delayedWork = nil
+    }
 }
 
 @MainActor final class YouraCloudSyncTests: XCTestCase {
@@ -323,5 +346,91 @@ private final class CloudMockProtocol: URLProtocol {
         try cloud.saveConfiguration()
         await sync(cloud, days: [day()])
         XCTAssertEqual(uploads.count, 3)
+    }
+
+    func testEmptyAssemblerDaysAreNotUploadedAndArchiveOnlySummaryStaysEmpty() async throws {
+        let cloud = try client()
+        let emptyDays = PersonalAssembler.build(ring: nil, health: PersonalHealthSnapshot(), preferences: PersonalPreferences())
+        XCTAssertEqual(emptyDays.count, 120)
+        await sync(cloud, days: emptyDays)
+        XCTAssertTrue(uploads.isEmpty)
+        XCTAssertEqual(cloud.status, "Connected. No saved days to upload yet.")
+
+        let populated = day()
+        await sync(cloud, days: emptyDays + [populated])
+        XCTAssertEqual(uploads.count, 1)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: uploads[0].body) as? [String: Any])
+        XCTAssertEqual((body["days"] as? [Any])?.count, 1)
+
+        var archiveOnly = PersonalDay(date: populated.date, wakeDateKey: "2026-11-28")
+        archiveOnly.archiveRecords = [PersonalArchiveRecord(table: "dailysleep", day: "2026-11-28", fields: ["score": "90"])]
+        let goals = PersonalGoals(), preferences = PersonalPreferences()
+        let live = PersonalLiveSnapshot.build([archiveOnly], preferences: preferences, goals: goals)
+        let cloudArchiveDay = YouraCloudDay.make(day: archiveOnly, live: live, goals: goals, preferences: preferences)
+        XCTAssertFalse(cloudArchiveDay.hasSharedSummary)
+
+        var noHRV = populated
+        noHRV.values.removeValue(forKey: PersonalMetric.hrv.rawValue)
+        noHRV.night?.hours = 30
+        let liveNoHRV = PersonalLiveSnapshot.build([noHRV], preferences: preferences, goals: goals)
+        let sanitized = YouraCloudDay.make(day: noHRV, live: liveNoHRV, goals: goals, preferences: preferences)
+        XCTAssertNil(sanitized.hrv)
+        XCTAssertNil(sanitized.hrvMethod)
+        XCTAssertNil(sanitized.sleepHours)
+        XCTAssertTrue(sanitized.hasSharedSummary)
+    }
+
+    func testDisablingSyncPreservesSavedHostAndNameDespiteUnsavedEdits() throws {
+        let cloud = try client()
+        cloud.serverURL = "not a valid host"
+        cloud.displayName = ""
+        try cloud.setEnabled(false)
+        XCTAssertFalse(cloud.enabled)
+        XCTAssertFalse(cloud.isSyncEnabled)
+        XCTAssertTrue(cloud.isConfigured)
+
+        let reloaded = YouraCloudSync(defaults: defaults, session: session)
+        XCTAssertFalse(reloaded.enabled)
+        XCTAssertEqual(reloaded.serverURL, "http://192.168.1.10:8080/youra")
+        XCTAssertEqual(reloaded.displayName, "Alex")
+        XCTAssertTrue(reloaded.isConfigured)
+    }
+
+    func testReceiptsRemainStableWhenLocalMidnightShiftsAcrossTimeZones() async throws {
+        let cloud = try client()
+        let chicagoMidnight = ISO8601DateFormatter().date(from: "2026-11-28T06:00:00Z")!
+        let tokyoMidnight = ISO8601DateFormatter().date(from: "2026-11-27T15:00:00Z")!
+        var beforeTravel = day()
+        beforeTravel.date = chicagoMidnight
+        beforeTravel.wakeDateKey = "2026-11-28"
+        var afterTravel = beforeTravel
+        afterTravel.date = tokyoMidnight
+
+        await sync(cloud, days: [beforeTravel])
+        await sync(cloud, days: [afterTravel])
+        XCTAssertEqual(uploads.count, 1)
+        XCTAssertEqual(cloud.status, "Up to date.")
+    }
+
+    func testSameDateComparisonRefreshPreservesDataAndIgnoresCancellation() async throws {
+        let cloud = try client()
+        let date = day().date, key = YouraCloudSync.dateKey(date)
+        mock.comparisonBody = Data("""
+        {"date":"\(key)","users":[{"user":{"id":"\(UUID().uuidString)","name":"Sam","time_zone":"America/Chicago","updated_at":"2026-11-29T12:00:00Z"},"day":{"date":"\(key)","sleep_score":88,"sleep_hours":7.5,"sleep_goal_hours":8,"score_version":"youra-goals-v1"}}]}
+        """.utf8)
+        await cloud.loadComparison(date: date)
+        XCTAssertEqual(cloud.comparison?.users.first?.user.name, "Sam")
+
+        let started = expectation(description: "Comparison refresh started")
+        mock.holdComparison = true
+        mock.holdComparisonStarted = started
+        let task = Task { await cloud.loadComparison(date: date) }
+        await fulfillment(of: [started], timeout: 3)
+        XCTAssertEqual(cloud.comparison?.users.first?.user.name, "Sam")
+        task.cancel()
+        await task.value
+        XCTAssertEqual(cloud.comparison?.users.first?.user.name, "Sam")
+        XCTAssertNil(cloud.comparisonError)
+        XCTAssertFalse(cloud.loadingComparison)
     }
 }

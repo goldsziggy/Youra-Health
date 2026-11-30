@@ -151,8 +151,9 @@ Use SQLite's online backup API to create a consistent snapshot while the server
 is running, then copy that snapshot out of the container:
 
 ```sh
-docker compose exec -T api python -c "import os, sqlite3; source = sqlite3.connect(os.environ.get('SQLITE_PATH', '/data/youra.sqlite3')); target = sqlite3.connect('/tmp/youra-backup.sqlite3'); source.backup(target); target.close(); source.close()"
+docker compose exec -T api python -c "import os, sqlite3; source = sqlite3.connect(os.environ.get('SQLITE_PATH', '/data/youra.sqlite3'), timeout=10); target = sqlite3.connect('/tmp/youra-backup.sqlite3'); source.backup(target); target.close(); source.close()"
 docker compose cp api:/tmp/youra-backup.sqlite3 ./youra-backup.sqlite3
+docker compose exec -T api rm -f /tmp/youra-backup.sqlite3
 ```
 
 Do not copy only the live database file while the API is running: committed data

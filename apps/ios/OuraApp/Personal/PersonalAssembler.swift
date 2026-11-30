@@ -30,11 +30,11 @@ enum PersonalAssembler {
             }
         }
         let directID = "direct-ring|\(ring?.device?.serial ?? "unverified")"
-        let ringNights = (ring?.nights ?? []).compactMap { row -> (row: NightRow, night: PersonalNight?, key: String)? in
+        let ringNights = (ring?.nights ?? []).compactMap { row -> (row: NightRow, key: String)? in
             guard let endUnix = row.end_unix else { return nil }
             let end = Date(timeIntervalSince1970: Double(endUnix))
             let key = recordedDates[RingNightIdentity(identity: directID, end: end)] ?? dayKey(end, calendar: calendar)
-            return (row, makeRingNight(row, identity: directID), key)
+            return (row, key)
         }
         let ringNightsByDate = Dictionary(grouping: ringNights, by: \.key)
         let sleep = (health.samples[HKCategoryTypeIdentifier.sleepAnalysis.rawValue] ?? []).compactMap { $0 as? HKCategorySample }
@@ -47,10 +47,9 @@ enum PersonalAssembler {
             let end = calendar.date(byAdding: .day, value: 1, to: date)!
             let label = dayKey(date, calendar: calendar)
             var day = PersonalDay(date: date, wakeDateKey: label)
-            let selectedRing = ringNightsByDate[label]?.max { $0.row.durationS < $1.row.durationS }
-            let ringNight = selectedRing?.row
-            let rn = selectedRing?.night
-            let hn = healthNight(samples: sleep, wakeDate: date)
+            let ringNight = ringNightsByDate[label]?.max { $0.row.durationS < $1.row.durationS }?.row
+            let rn = ringNight.flatMap { makeRingNight($0, identity: directID) }
+            let hn = healthNight(samples: sleep, wakeDate: date, calendar: calendar)
             let preferred = preferences.source(.sleep)
             day.directRingNight = rn
             day.sleepInput = preferences.resolvedSleepInput
@@ -186,8 +185,7 @@ enum PersonalAssembler {
         }
         return (seconds + end.timeIntervalSince(start)) / 3600
     }
-    private static func healthNight(samples: [HKCategorySample], wakeDate: Date) -> [PersonalSource: PersonalNight] {
-        let cal = Calendar.current
+    private static func healthNight(samples: [HKCategorySample], wakeDate: Date, calendar cal: Calendar = .current) -> [PersonalSource: PersonalNight] {
         let noon = cal.date(byAdding: .hour, value: 12, to: wakeDate)!
         let previousNoon = cal.date(byAdding: .day, value: -1, to: noon)!
         let asleepCodes = Set([HKCategoryValueSleepAnalysis.asleepUnspecified.rawValue,

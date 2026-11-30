@@ -46,22 +46,46 @@ struct YouraCloudDay: Codable {
         case hrvMethod = "hrv_method", activeEnergy = "active_energy", sleepSource = "sleep_source", scoreVersion = "score_version"
     }
 
+    var hasSharedSummary: Bool {
+        sleepScore != nil || activityScore != nil || recoveryScore != nil ||
+        sleepHours != nil || efficiency != nil || restingHR != nil ||
+        hrv != nil || steps != nil || activeEnergy != nil || sleepSource != nil
+    }
+
     static func make(day: PersonalDay, live: PersonalLiveSnapshot, goals: PersonalGoals,
                      preferences: PersonalPreferences, calendar: Calendar = .current) -> Self {
         let selected = live.byDate[day.date]
         let scores = live.scores[day.date]
         let night = selected?.night
-        return Self(date: day.wakeDateKey ?? YouraCloudSync.dateKey(day.date, calendar: calendar),
+        let dateKey = day.wakeDateKey ?? YouraCloudSync.dateKey(day.date, calendar: calendar)
+        var archivedDay = day
+        archivedDay.wakeDateKey = dateKey
+        // Keep the archived payload invariant across local time-zone changes.
+        if let canonicalDate = YouraCloudSync.utcDate(dateKey) {
+            archivedDay.date = canonicalDate
+        }
+        func bounded(_ value: Double?, in range: ClosedRange<Double>) -> Double? {
+            value.flatMap { $0.isFinite && range.contains($0) ? $0 : nil }
+        }
+        func nonnegative(_ value: Double?) -> Double? {
+            value.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+        }
+        let hrvValue = selected?.value(.hrv)
+        let hrv = nonnegative(hrvValue?.value)
+        return Self(date: dateKey,
                     sleepScore: scores?.sleep.score, activityScore: scores?.activity.score,
                     recoveryScore: scores?.recovery.score,
-                    sleepHours: night?.hours ?? selected?.value(.sleep)?.value,
-                    sleepGoalHours: goals.sleepHours, efficiency: night?.value(.efficiency),
-                    restingHR: selected?.value(.restingHR)?.value, hrv: selected?.value(.hrv)?.value,
-                    hrvMethod: selected?.value(.hrv)?.method ?? night?.hrvMethod,
-                    steps: selected?.value(.steps)?.value, activeEnergy: selected?.value(.energy)?.value,
+                    sleepHours: bounded(night?.hours ?? selected?.value(.sleep)?.value, in: 0...24),
+                    sleepGoalHours: bounded(goals.sleepHours, in: 4...12) ?? 8,
+                    efficiency: bounded(night?.value(.efficiency), in: 0...100),
+                    restingHR: nonnegative(selected?.value(.restingHR)?.value),
+                    hrv: hrv,
+                    hrvMethod: hrv != nil ? (hrvValue?.method ?? night?.hrvMethod) : nil,
+                    steps: nonnegative(selected?.value(.steps)?.value),
+                    activeEnergy: nonnegative(selected?.value(.energy)?.value),
                     sleepSource: night?.sleepSourceTitle,
                     scoreVersion: "youra-goals-v1",
-                    payload: YouraCloudPayload(day: day, goals: goals, preferences: preferences))
+                    payload: YouraCloudPayload(day: archivedDay, goals: goals, preferences: preferences))
     }
 }
 
@@ -88,6 +112,15 @@ enum YouraCloudError: LocalizedError {
         case .incompleteAcknowledgement: return "The server did not confirm every day. Your data will be retried on the next sync."
         case .oversizedDay(let date): return "The saved record for \(date) is too large to upload in one request."
         }
+    }
+}
+
+private final class CloudNoRedirect: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 }
 
@@ -122,17 +155,28 @@ enum YouraCloudError: LocalizedError {
     private struct Acknowledgement: Decodable { let accepted: Int }
     private let defaults: UserDefaults
     private let session: URLSession
+    private let ownsSession: Bool
     private let maxBatchBytes: Int
     private var configuration: Configuration
     @Published private(set) var configurationRevision = 0
     private var comparisonRevision = 0
     private var pending: Work?
+    private var activeUpload: Task<Void, Error>?
     private static let prefix = "youra.cloud."
 
-    init(defaults: UserDefaults = .standard, session: URLSession = .shared,
+    private static func makeSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config, delegate: CloudNoRedirect(), delegateQueue: nil)
+    }
+
+    init(defaults: UserDefaults = .standard, session: URLSession? = nil,
          maxBatchBytes: Int = 18 * 1024 * 1024) {
         self.defaults = defaults
-        self.session = session
+        self.ownsSession = session == nil
+        self.session = session ?? Self.makeSession()
         self.maxBatchBytes = min(maxBatchBytes, 18 * 1024 * 1024)
         let config = defaults.data(forKey: Self.prefix + "configuration")
             .flatMap { try? JSONDecoder().decode(Configuration.self, from: $0) }
@@ -152,12 +196,40 @@ enum YouraCloudError: LocalizedError {
         if config.enabled { status = "Ready to sync when this iPhone refreshes." }
     }
 
+    deinit {
+        if ownsSession { session.invalidateAndCancel() }
+    }
+
     /// Uses saved settings, so editing a host never silently sends data there.
     var isConfigured: Bool {
         (try? Self.validatedBaseURL(configuration.host)) != nil && !configuration.name.isEmpty
     }
 
     var isSyncEnabled: Bool { configuration.enabled && isConfigured }
+
+    func setEnabled(_ enabled: Bool) throws {
+        if enabled {
+            self.enabled = true
+            do {
+                try saveConfiguration()
+            } catch {
+                self.enabled = configuration.enabled
+                throw error
+            }
+            return
+        }
+        self.enabled = false
+        let next = Configuration(enabled: false, host: configuration.host, name: configuration.name)
+        let encoded = try JSONEncoder().encode(next)
+        if next != configuration {
+            configurationRevision += 1
+            activeUpload?.cancel()
+        }
+        configuration = next
+        defaults.set(encoded, forKey: Self.prefix + "configuration")
+        pending = nil
+        status = "Sync is off."
+    }
 
     func saveConfiguration() throws {
         let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -176,6 +248,7 @@ enum YouraCloudError: LocalizedError {
             comparison = nil
             comparisonError = nil
             loadingComparison = false
+            activeUpload?.cancel()
             if next.host != configuration.host {
                 // A newly selected destination receives a full history on first sync.
                 defaults.removeObject(forKey: receiptKey(host: host))
@@ -203,10 +276,15 @@ enum YouraCloudError: LocalizedError {
         while let work = pending {
             pending = nil
             let config = configuration, revision = configurationRevision
+            let task = Task { try await self.upload(work, configuration: config, revision: revision) }
+            activeUpload = task
             do {
-                try await upload(work, configuration: config, revision: revision)
+                try await task.value
+                if activeUpload == task { activeUpload = nil }
             } catch {
+                if activeUpload == task { activeUpload = nil }
                 guard revision == configurationRevision else { continue }
+                if error is CancellationError || (error as? URLError)?.code == .cancelled { continue }
                 status = "Sync failed. \(error.localizedDescription) Saved data remains on this iPhone."
                 // Nothing is acknowledged after a failure. A future refresh retries.
                 pending = nil
@@ -230,7 +308,7 @@ enum YouraCloudError: LocalizedError {
         let priorReceipts = receipts
         let calendar = Calendar.current
         let prepared = try await Task.detached(priority: .utility) {
-            let records = work.days.sorted { $0.date < $1.date }.map {
+            let records = work.days.filter(Self.hasSyncableData).sorted { $0.date < $1.date }.map {
                 YouraCloudDay.make(day: $0, live: work.live, goals: work.goals,
                                    preferences: work.preferences, calendar: calendar)
             }
@@ -281,14 +359,14 @@ enum YouraCloudError: LocalizedError {
     func loadComparison(date: Date) async {
         comparisonRevision += 1
         let revision = comparisonRevision, configRevision = configurationRevision
-        comparison = nil
+        let key = Self.dateKey(date)
+        if comparison?.date != key { comparison = nil }
         comparisonError = nil
         loadingComparison = true
         defer { if revision == comparisonRevision { loadingComparison = false } }
         do {
             guard isConfigured else { throw YouraCloudError.notConfigured }
             let base = try Self.validatedBaseURL(configuration.host)
-            let key = Self.dateKey(date)
             var req = try request(base: base, path: ["v1", "comparison"], method: "GET", body: nil)
             var parts = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)!
             parts.queryItems = [URLQueryItem(name: "date", value: key)]
@@ -299,6 +377,8 @@ enum YouraCloudError: LocalizedError {
             comparison = value
         } catch {
             guard revision == comparisonRevision, configRevision == configurationRevision else { return }
+            if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
+            comparison = nil
             comparisonError = error.localizedDescription
         }
     }
@@ -330,9 +410,25 @@ enum YouraCloudError: LocalizedError {
         return formatter.string(from: date)
     }
 
+    nonisolated static func utcDate(_ key: String) -> Date? {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.isLenient = false
+        guard key.count == 10, let date = formatter.date(from: key), formatter.string(from: date) == key else { return nil }
+        return date
+    }
+
+    nonisolated static func hasSyncableData(_ day: PersonalDay) -> Bool {
+        !day.values.isEmpty || day.night != nil || day.liveNight != nil ||
+        day.directRingNight != nil || !day.workouts.isEmpty || !(day.archiveRecords ?? []).isEmpty
+    }
+
     private func request(base: URL, path: [String], method: String, body: Data?) throws -> URLRequest {
         let url = path.reduce(base) { $0.appendingPathComponent($1) }
-        var req = URLRequest(url: url, timeoutInterval: 30)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
         req.httpMethod = method
         req.httpBody = body
         req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -341,7 +437,9 @@ enum YouraCloudError: LocalizedError {
     }
 
     private func send<Response: Decodable>(_ request: URLRequest) async throws -> Response {
+        try Task.checkCancellation()
         let (data, response) = try await session.data(for: request)
+        try Task.checkCancellation()
         guard let response = response as? HTTPURLResponse else { throw YouraCloudError.badResponse }
         guard (200...299).contains(response.statusCode) else { throw YouraCloudError.rejected(response.statusCode) }
         do { return try Self.decoder().decode(Response.self, from: data) }

@@ -133,10 +133,19 @@ def test_invalid_batch_is_atomic(client, user, changes):
     {"name": "  ", "time_zone": "UTC"},
     {"name": "x" * 81, "time_zone": "UTC"},
     {"name": "Name", "time_zone": "Not/AZone"},
+    {"name": "Name", "time_zone": "GMT+2500"},
 ])
 def test_invalid_profile(client, profile):
     response = client.put(f"/v1/users/{uuid4()}", json=profile)
     assert response.status_code == 422, response.text
+
+
+@pytest.mark.parametrize("tz", ["GMT-0600", "GMT+05:30"])
+def test_fixed_offset_time_zones_are_accepted(client, tz):
+    response = client.put(f"/v1/users/{uuid4()}", json={"name": "Traveler", "time_zone": tz})
+    assert response.status_code == 200, response.text
+    assert response.json()["time_zone"] == tz
+    assert response.headers.get("cache-control") == "no-store"
 
 
 def test_batch_bounds_unknown_user_and_invalid_ranges(client, user):
@@ -158,4 +167,6 @@ def test_oversize_chunked_body_is_rejected(client, user):
 
 
 def test_health(client):
-    assert client.get("/healthz").json() == {"status": "ok"}
+    response = client.get("/healthz")
+    assert response.json() == {"status": "ok"}
+    assert response.headers.get("cache-control") == "no-store"

@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager, contextmanager
 from datetime import date, datetime
 import json
 import os
+import re
 import sqlite3
 from pathlib import Path
 from typing import Annotated, Any
@@ -17,6 +18,7 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_valida
 
 
 MAX_BODY_BYTES = 20 * 1024 * 1024
+FIXED_OFFSET_TZ = re.compile(r"^GMT[+-](?:[01]\d|2[0-3]):?[0-5]\d$")
 Score = Annotated[int, Field(strict=True, ge=0, le=100)]
 Nonnegative = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
@@ -39,6 +41,8 @@ class ProfileInput(BaseModel):
     @field_validator("time_zone")
     @classmethod
     def valid_time_zone(cls, value: str) -> str:
+        if FIXED_OFFSET_TZ.match(value):
+            return value
         try:
             ZoneInfo(value)
         except (ZoneInfoNotFoundError, ValueError) as error:
@@ -100,13 +104,24 @@ class BodyLimit:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
+
+        async def send_no_store(message):
+            if message["type"] == "http.response.start":
+                response_headers = list(message.get("headers", []))
+                if not any(name.lower() == b"cache-control" for name, _ in response_headers):
+                    response_headers.append((b"cache-control", b"no-store"))
+                message = {**message, "headers": response_headers}
+            await send(message)
+
         headers = dict(scope.get("headers", []))
         try:
             declared = int(headers.get(b"content-length", b"0"))
         except ValueError:
-            return await JSONResponse({"detail": "Invalid Content-Length"}, 400)(scope, receive, send)
+            return await JSONResponse({"detail": "Invalid Content-Length"}, 400)(scope, receive, send_no_store)
+        if declared < 0:
+            return await JSONResponse({"detail": "Invalid Content-Length"}, 400)(scope, receive, send_no_store)
         if declared > self.max_bytes:
-            return await JSONResponse({"detail": "Request body exceeds 20 MiB"}, 413)(scope, receive, send)
+            return await JSONResponse({"detail": "Request body exceeds 20 MiB"}, 413)(scope, receive, send_no_store)
         body = bytearray()
         while True:
             message = await receive()
@@ -114,7 +129,7 @@ class BodyLimit:
                 return
             body.extend(message.get("body", b""))
             if len(body) > self.max_bytes:
-                return await JSONResponse({"detail": "Request body exceeds 20 MiB"}, 413)(scope, receive, send)
+                return await JSONResponse({"detail": "Request body exceeds 20 MiB"}, 413)(scope, receive, send_no_store)
             if not message.get("more_body", False):
                 break
         delivered = False
@@ -126,7 +141,7 @@ class BodyLimit:
                 return {"type": "http.request", "body": bytes(body), "more_body": False}
             return await receive()
 
-        await self.app(scope, replay, send)
+        await self.app(scope, replay, send_no_store)
 
 
 def database_path() -> Path:
@@ -151,7 +166,7 @@ def initialize_database():
     database_path().parent.mkdir(parents=True, exist_ok=True)
     with connect() as conn:
         conn.execute("PRAGMA journal_mode = WAL")
-        conn.executescript(Path(__file__).with_name("schema.sql").read_text())
+        conn.executescript(Path(__file__).with_name("schema.sql").read_text(encoding="utf-8"))
 
 
 @asynccontextmanager

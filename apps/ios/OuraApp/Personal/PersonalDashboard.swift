@@ -28,6 +28,7 @@ import UniformTypeIdentifiers
     private var authorized = UserDefaults.standard.bool(forKey: "personal.health.connected")
     private var refreshPending = false
     private var scheduled: Task<Void, Never>?
+    private var goalSyncTask: Task<Void, Never>?
     var isDemo: Bool {
         #if DEBUG
         ProcessInfo.processInfo.arguments.contains("--demo-dashboard")
@@ -136,20 +137,29 @@ import UniformTypeIdentifiers
     func saveGoals() {
         guard !isDemo else { return }
         goals.save()
-        Task { await prepareLive(); await syncCloud() }
+        goalSyncTask?.cancel()
+        goalSyncTask = Task { [weak self] in
+            guard let self else { return }
+            guard await self.prepareLive() else { return }
+            do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
+            guard !Task.isCancelled else { return }
+            await self.syncCloud()
+        }
     }
     func syncCloud() async {
         await cloud.sync(days: days, live: live, goals: goals, preferences: preferences, isDemo: isDemo)
     }
     private var presentationRevision = 0
-    private func prepareLive() async {
+    @discardableResult
+    private func prepareLive() async -> Bool {
         presentationRevision += 1
         let revision = presentationRevision
         let stored = days, preferences = preferences, goals = goals
         let snapshot = await Task.detached(priority: .utility) { PersonalLiveSnapshot.build(stored, preferences: preferences, goals: goals) }.value
-        guard revision == presentationRevision else { return }
+        guard revision == presentationRevision else { return false }
         live = snapshot
         await prepareInsights()
+        return revision == presentationRevision
     }
     private func prepareInsights() async {
         insightRevision += 1; let revision = insightRevision
@@ -207,7 +217,10 @@ import UniformTypeIdentifiers
                 return (records: result.records.count, skipped: result.skipped, saved: saved.count)
             }.value
             archiveCount = result.saved
-            importStatus = "Imported \(result.records) records. \(result.skipped) undated rows skipped. Historical data stays on this iPhone."
+            let storageNote = cloud.isSyncEnabled
+                ? "Imported history will sync to your configured private instance."
+                : "Historical data stays on this iPhone."
+            importStatus = "Imported \(result.records) records. \(result.skipped) undated rows skipped. \(storageNote)"
             refreshing = false
             await refresh()
         } catch {
@@ -434,7 +447,17 @@ struct PersonalSettings: View {
                 Section("Youra") {
                     NavigationLink { YouraHermesSettings(onDailyBriefEnabled: { await model.sendDailyBriefAfterOuraSync() }) } label: { Label("AI & Messages", systemImage: "waveform") }
                 }
-                YouraCloudSettingsSection(cloud: model.cloud, syncNow: { await model.syncCloud() }).disabled(model.isDemo)
+                if model.isDemo {
+                    Section("Instance sync") {
+                        Label("Instance sync is off in Demo", systemImage: "person.2")
+                            .foregroundStyle(.secondary)
+                        Text("Demo mode never displays or uses your private sync settings.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    YouraCloudSettingsSection(cloud: model.cloud, syncNow: { await model.syncCloud() })
+                }
                 Section("Apple Health") {
                     Button("Connect or review Apple Health access") { Task { await model.connectHealth() } }.disabled(model.refreshing || model.isDemo)
                     Text("Read-only access. Apple Watch records appear through Apple Health; no separate Bluetooth pairing is needed. HealthKit does not disclose read denial.").font(.footnote).foregroundStyle(.secondary)

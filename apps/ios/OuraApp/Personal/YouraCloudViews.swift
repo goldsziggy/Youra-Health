@@ -25,14 +25,11 @@ struct YouraCloudSettingsSection: View {
             Toggle("Sync to my server", isOn: Binding(
                 get: { cloud.enabled },
                 set: { enabled in
-                    let previous = cloud.enabled
-                    cloud.enabled = enabled
                     do {
-                        try cloud.saveConfiguration()
+                        try cloud.setEnabled(enabled)
                         validationError = nil
                         if enabled { Task { await syncNow() } }
                     } catch {
-                        cloud.enabled = previous
                         validationError = error.localizedDescription
                     }
                 }
@@ -43,7 +40,7 @@ struct YouraCloudSettingsSection: View {
             Button(action: saveAndSync) {
                 Label(cloud.enabled ? "Save & sync now" : "Save settings", systemImage: "arrow.triangle.2.circlepath")
             }
-            .disabled(saving || cloud.syncing)
+            .disabled(saving)
             .accessibilityIdentifier("cloud-save-sync")
 
             if saving || cloud.syncing {
@@ -75,7 +72,7 @@ struct YouraCloudSettingsSection: View {
     }
 
     private func saveAndSync() {
-        guard !saving, !cloud.syncing else { return }
+        guard !saving else { return }
         do {
             try cloud.saveConfiguration()
             validationError = nil
@@ -160,7 +157,7 @@ struct YouraComparisonView: View {
                             .frame(minWidth: 32, minHeight: 44)
                     }
                     .buttonStyle(.borderless)
-                    .disabled(Calendar.current.isDateInToday(selectedDate))
+                    .disabled(Calendar.current.startOfDay(for: selectedDate) >= Calendar.current.startOfDay(for: Date()))
                     .accessibilityLabel("Next day")
                 }
                 if !Calendar.current.isDateInToday(selectedDate) {
@@ -206,7 +203,7 @@ struct YouraComparisonView: View {
             }
             .accessibilityIdentifier("comparison-sync-status")
 
-            if cloud.loadingComparison {
+            if cloud.loadingComparison && currentComparison == nil {
                 Section { ProgressView("Loading shared nights…").frame(maxWidth: .infinity, alignment: .center) }
             }
 
@@ -240,7 +237,7 @@ struct YouraComparisonView: View {
 
     private func personSection(_ entry: YouraCloudComparisonEntry) -> some View {
         Section {
-            if let day = entry.day {
+            if let day = entry.day, day.hasSharedSummary {
                 let layout = textSize.isAccessibilitySize
                     ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
                     : AnyLayout(HStackLayout(alignment: .top, spacing: 12))
@@ -285,7 +282,7 @@ struct YouraComparisonView: View {
                     LabeledContent("Activity score", value: score(day.activityScore))
                     LabeledContent("Resting heart rate", value: PersonalDisplay.value(day.restingHR, metric: .restingHR))
                     LabeledContent("HRV", value: PersonalDisplay.value(day.hrv, metric: .hrv))
-                    if let method = day.hrvMethod, !method.isEmpty {
+                    if day.hrv != nil, let method = day.hrvMethod, !method.isEmpty {
                         Text("HRV method: \(method)").font(.caption).foregroundStyle(.secondary)
                     }
                     LabeledContent("Steps", value: PersonalDisplay.value(day.steps, metric: .steps))
