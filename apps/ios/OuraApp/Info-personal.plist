@@ -34,6 +34,8 @@
 	<string>Youra connects to your Oura ring over Bluetooth to read your health data on-device.</string>
 	<key>NSHealthShareUsageDescription</key>
 	<string>Youra reads sleep, heart rate, HRV, steps, active energy, and workouts to combine your Apple Watch and Oura data on this iPhone.</string>
+	<key>NSHealthUpdateUsageDescription</key>
+	<string>Youra does not add or change Apple Health records. It only reads the health data you choose to share.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Youra connects to the private sync server you choose to store your health history and compare with other people in your instance.</string>
 	<key>NSAppTransportSecurity</key>
