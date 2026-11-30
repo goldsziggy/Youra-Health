@@ -159,16 +159,31 @@ Interactive API documentation is available at `/docs`.
 | GET | `/v1/users` | `{ "users": [...] }`, ordered by name |
 | POST | `/v1/users/{uuid}/days` | Upload `{ "days": [...] }`; returns `{ "accepted": 2 }` |
 | GET | `/v1/comparison?date=2026-11-29` | `{ "date": "2026-11-29", "users": [{ "user": {...}, "day": {...} }] }`; `day` is null when absent |
+| GET | `/v1/comparison/history?from=2026-11-01&to=2026-11-30` | `{ "from": "2026-11-01", "to": "2026-11-30", "users": [{ "user": {...}, "days": [...] }] }`; inclusive summary history, maximum 90 dates |
 | GET | `/v1/users/{uuid}/days?from=2026-11-01&to=2026-11-30` | Inclusive history/export with full payloads |
 
 Profile responses include `id`, `name`, `time_zone`, and `updated_at` (ISO 8601).
 Comparison responses omit the archival `payload` so loading the shared view does
-not download everyone's full sleep timeline; the history/export endpoint retains it.
+not download everyone's full sleep timeline; the per-user history/export endpoint
+retains it. Comparison history includes all profiles, with an empty `days` array
+for anyone without records in the requested window. People are ordered by name
+then ID, and actual recorded wake dates are ordered oldest first. Missing dates
+are not filled with zero scores. Both range endpoints require `YYYY-MM-DD` wake
+dates; reversed ranges are rejected. Comparison history also rejects windows
+longer than 90 inclusive dates with HTTP 422.
 Daily records have a required `date`, `sleep_goal_hours` (4–12), `score_version`,
 and `payload` object. Optional fields are `sleep_score`, `activity_score`,
 `recovery_score`, `sleep_hours`, `efficiency`, `resting_hr`, `hrv`, `hrv_method`,
-`steps`, `active_energy` and `sleep_source`. Missing optional fields become null.
+`steps`, `active_energy`, `steps_goal` (1,000–30,000), `active_energy_goal`
+(100–1,500 kcal) and `sleep_source`. Missing optional fields become null.
 Scores are integers from 0 to 100. Use `youra-goals-v1` for the current app formula.
+
+Movement goals describe the person's saved goals when the app uploads the day.
+They are optional for compatibility with older clients and stored records. An
+absent goal is unknown, so comparison rewards must not substitute a default.
+Existing SQLite JSON records need no migration. Update the server image before
+installing the app release that uploads movement goals: older servers reject
+these new fields because the upload contract forbids unrecognized fields.
 
 ## Back up SQLite
 

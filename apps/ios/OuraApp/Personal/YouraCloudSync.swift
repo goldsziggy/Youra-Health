@@ -38,12 +38,16 @@ struct YouraCloudDay: Codable {
     let sleepSource: String?
     let scoreVersion: String
     var payload: YouraCloudPayload?
+    // Older summaries did not share movement goals. Missing remains unknown.
+    var stepsGoal: Double? = nil
+    var activeEnergyGoal: Double? = nil
 
     enum CodingKeys: String, CodingKey {
         case date, efficiency, hrv, steps, payload
         case sleepScore = "sleep_score", activityScore = "activity_score", recoveryScore = "recovery_score"
         case sleepHours = "sleep_hours", sleepGoalHours = "sleep_goal_hours", restingHR = "resting_hr"
         case hrvMethod = "hrv_method", activeEnergy = "active_energy", sleepSource = "sleep_source", scoreVersion = "score_version"
+        case stepsGoal = "steps_goal", activeEnergyGoal = "active_energy_goal"
     }
 
     var hasSharedSummary: Bool {
@@ -85,7 +89,9 @@ struct YouraCloudDay: Codable {
                     activeEnergy: nonnegative(selected?.value(.energy)?.value),
                     sleepSource: night?.sleepSourceTitle,
                     scoreVersion: "youra-goals-v1",
-                    payload: YouraCloudPayload(day: archivedDay, goals: goals, preferences: preferences))
+                    payload: YouraCloudPayload(day: archivedDay, goals: goals, preferences: preferences),
+                    stepsGoal: bounded(goals.steps, in: 1_000...30_000),
+                    activeEnergyGoal: bounded(goals.activeEnergy, in: 100...1_500))
     }
 }
 
@@ -100,8 +106,26 @@ struct YouraCloudComparison: Decodable {
     let users: [YouraCloudComparisonEntry]
 }
 
+/// Bounded daily summaries for charts. The server excludes archived payloads.
+struct YouraCloudHistoryEntry: Decodable, Identifiable {
+    let user: YouraCloudUser
+    let days: [YouraCloudDay]
+    var id: UUID { user.id }
+}
+
+struct YouraCloudHistory: Decodable {
+    let fromDate: String
+    let toDate: String
+    let users: [YouraCloudHistoryEntry]
+
+    enum CodingKeys: String, CodingKey {
+        case fromDate = "from", toDate = "to", users
+    }
+}
+
 enum YouraCloudError: LocalizedError {
     case invalidHost, invalidName, notConfigured, badResponse, rejected(Int), incompleteAcknowledgement, oversizedDay(String)
+    case invalidHistoryRange, historyUnavailable
     var errorDescription: String? {
         switch self {
         case .invalidHost: return "Enter a full HTTP or HTTPS host URL, without a username, password, query or fragment."
@@ -111,6 +135,8 @@ enum YouraCloudError: LocalizedError {
         case .rejected(let code): return "Youra server returned HTTP \(code). Check the host URL and server status."
         case .incompleteAcknowledgement: return "The server did not confirm every day. Your data will be retried on the next sync."
         case .oversizedDay(let date): return "The saved record for \(date) is too large to upload in one request."
+        case .invalidHistoryRange: return "Choose a history range of 1 to 90 days, with the start date before or on the end date."
+        case .historyUnavailable: return "This server does not support comparison history yet. Update your Youra server image, then try again."
         }
     }
 }
@@ -134,6 +160,9 @@ private final class CloudNoRedirect: NSObject, URLSessionTaskDelegate {
     @Published private(set) var comparison: YouraCloudComparison?
     @Published private(set) var loadingComparison = false
     @Published private(set) var comparisonError: String?
+    @Published private(set) var history: YouraCloudHistory?
+    @Published private(set) var loadingHistory = false
+    @Published private(set) var historyError: String?
     let userID: UUID
 
     private struct Configuration: Codable, Equatable {
@@ -160,6 +189,7 @@ private final class CloudNoRedirect: NSObject, URLSessionTaskDelegate {
     private var configuration: Configuration
     @Published private(set) var configurationRevision = 0
     private var comparisonRevision = 0
+    private var historyRevision = 0
     private var pending: Work?
     private var activeUpload: Task<Void, Error>?
     private static let prefix = "youra.cloud."
@@ -248,6 +278,10 @@ private final class CloudNoRedirect: NSObject, URLSessionTaskDelegate {
             comparison = nil
             comparisonError = nil
             loadingComparison = false
+            historyRevision += 1
+            history = nil
+            historyError = nil
+            loadingHistory = false
             activeUpload?.cancel()
             if next.host != configuration.host {
                 // A newly selected destination receives a full history on first sync.
@@ -380,6 +414,51 @@ private final class CloudNoRedirect: NSObject, URLSessionTaskDelegate {
             if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
             comparison = nil
             comparisonError = error.localizedDescription
+        }
+    }
+
+    /// Refreshes only saved-host summaries. An older request cannot replace a
+    /// newer date range or repopulate data after the destination changes.
+    func loadHistory(from start: Date, to end: Date) async {
+        historyRevision += 1
+        let revision = historyRevision, configRevision = configurationRevision
+        let fromKey = Self.dateKey(start), toKey = Self.dateKey(end)
+        if history?.fromDate != fromKey || history?.toDate != toKey { history = nil }
+        historyError = nil
+        loadingHistory = true
+        defer { if revision == historyRevision { loadingHistory = false } }
+        do {
+            guard isConfigured else { throw YouraCloudError.notConfigured }
+            guard let first = Self.utcDate(fromKey), let last = Self.utcDate(toKey),
+                  last >= first, last.timeIntervalSince(first) < 90 * 86_400 else {
+                throw YouraCloudError.invalidHistoryRange
+            }
+            let base = try Self.validatedBaseURL(configuration.host)
+            var req = try request(base: base, path: ["v1", "comparison", "history"], method: "GET", body: nil)
+            var parts = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)!
+            parts.queryItems = [URLQueryItem(name: "from", value: fromKey), URLQueryItem(name: "to", value: toKey)]
+            req.url = parts.url
+            let value: YouraCloudHistory = try await send(req)
+            guard revision == historyRevision, configRevision == configurationRevision else { return }
+            guard value.fromDate == fromKey, value.toDate == toKey,
+                  Set(value.users.map(\.id)).count == value.users.count,
+                  value.users.allSatisfy({ entry in
+                      Set(entry.days.map(\.date)).count == entry.days.count && entry.days.allSatisfy { day in
+                          Self.utcDate(day.date) != nil && day.date >= fromKey && day.date <= toKey
+                      }
+                  }) else { throw YouraCloudError.badResponse }
+            history = value
+        } catch {
+            guard revision == historyRevision, configRevision == configurationRevision else { return }
+            if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
+            if case YouraCloudError.rejected(404) = error {
+                history = nil
+                historyError = YouraCloudError.historyUnavailable.localizedDescription
+            } else {
+                // Retain an already loaded snapshot of this exact range, so a
+                // failed refresh does not erase useful data or invent new data.
+                historyError = error.localizedDescription
+            }
         }
     }
 

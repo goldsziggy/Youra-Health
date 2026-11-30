@@ -268,7 +268,7 @@ struct PersonalDashboard: View {
             PersonalTrends(model: model).tabItem { Label("Trends", systemImage: "chart.xyaxis.line") }.tag(1)
             Group {
                 if model.isDemo {
-                    ContentUnavailableView("Instance sync is off in Demo", systemImage: "person.2", description: Text("Demo records never upload and this preview does not read your private server."))
+                    YouraComparisonView(cloud: model.cloud, syncNow: {}, openSettings: {}, previewHistory: YouraComparisonDemo.history())
                 } else {
                     YouraComparisonView(cloud: model.cloud, syncNow: { await model.syncCloud() }, openSettings: { tab = 3 })
                 }
@@ -295,6 +295,7 @@ struct PersonalDashboard: View {
             updateCloudSync()
             #if DEBUG
             if model.isDemo && ProcessInfo.processInfo.arguments.contains("--preview-sleep-settings") { tab = 3 }
+            if model.isDemo && ProcessInfo.processInfo.arguments.contains("--demo-compare") { tab = 4 }
             #endif
             #if DEBUG
             if model.isDemo && ProcessInfo.processInfo.arguments.contains("--preview-sync") {

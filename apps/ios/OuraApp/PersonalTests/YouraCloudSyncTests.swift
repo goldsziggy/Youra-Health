@@ -164,6 +164,8 @@ private final class CloudMockProtocol: URLProtocol {
         XCTAssertNil(record["activity_score"])
         XCTAssertNil(record["recovery_score"])
         XCTAssertNil(record["steps"])
+        XCTAssertEqual(record["steps_goal"] as? Double, 8_000)
+        XCTAssertEqual(record["active_energy_goal"] as? Double, 400)
         let payload = try XCTUnwrap(record["payload"] as? [String: Any])
         let archived = try XCTUnwrap(payload["day"] as? [String: Any])
         let night = try XCTUnwrap(archived["night"] as? [String: Any])
@@ -171,6 +173,42 @@ private final class CloudMockProtocol: URLProtocol {
         XCTAssertEqual((night["heartRate"] as? [Any])?.count, 1)
         XCTAssertNotNil(payload["goals"])
         XCTAssertNotNil(payload["preferences"])
+    }
+
+    func testMovementGoalSummaryDecodesOldDaysAndOmitsUnknownGoalsWhenEncoding() throws {
+        let legacy = Data(#"{"date":"2026-11-29","sleep_goal_hours":8,"score_version":"youra-goals-v1"}"#.utf8)
+        var summary = try JSONDecoder().decode(YouraCloudDay.self, from: legacy)
+        XCTAssertNil(summary.stepsGoal)
+        XCTAssertNil(summary.activeEnergyGoal)
+        let encoded = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(summary)) as? [String: Any])
+        XCTAssertNil(encoded["steps_goal"])
+        XCTAssertNil(encoded["active_energy_goal"])
+
+        summary.stepsGoal = 9_500
+        summary.activeEnergyGoal = 450
+        let restored = try JSONDecoder().decode(YouraCloudDay.self, from: JSONEncoder().encode(summary))
+        XCTAssertEqual(restored.stepsGoal, 9_500)
+        XCTAssertEqual(restored.activeEnergyGoal, 450)
+    }
+
+    func testSharedMovementGoalsUseSavedValuesAndRejectOutOfBoundsTargets() {
+        let saved = day(), preferences = PersonalPreferences()
+        let live = PersonalLiveSnapshot.build([saved], preferences: preferences, goals: PersonalGoals())
+        var goals = PersonalGoals()
+        for (steps, energy) in [(1_000.0, 100.0), (9_500.0, 450.0), (30_000.0, 1_500.0)] {
+            goals.steps = steps
+            goals.activeEnergy = energy
+            let summary = YouraCloudDay.make(day: saved, live: live, goals: goals, preferences: preferences)
+            XCTAssertEqual(summary.stepsGoal, steps)
+            XCTAssertEqual(summary.activeEnergyGoal, energy)
+        }
+        for (steps, energy) in [(999.0, 99.0), (30_001.0, 1_501.0), (.nan, .infinity)] {
+            goals.steps = steps
+            goals.activeEnergy = energy
+            let summary = YouraCloudDay.make(day: saved, live: live, goals: goals, preferences: preferences)
+            XCTAssertNil(summary.stepsGoal)
+            XCTAssertNil(summary.activeEnergyGoal)
+        }
     }
 
     func testSuccessfulDaysAreNotUploadedAgainIncludingAfterRestart() async throws {

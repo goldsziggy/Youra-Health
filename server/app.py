@@ -18,6 +18,7 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_valida
 
 
 MAX_BODY_BYTES = 20 * 1024 * 1024
+MAX_COMPARISON_DAYS = 90
 FIXED_OFFSET_TZ = re.compile(r"^GMT[+-](?:[01]\d|2[0-3]):?[0-5]\d$")
 Score = Annotated[int, Field(strict=True, ge=0, le=100)]
 Nonnegative = Annotated[float, Field(ge=0, allow_inf_nan=False)]
@@ -25,7 +26,7 @@ Nonnegative = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 def parse_wake_date(value: Any) -> date:
     # Never accept a Unix timestamp or shift a local wake date through UTC.
-    if not isinstance(value, str) or len(value) != 10:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
         raise ValueError("Use a local wake date in YYYY-MM-DD format")
     return date.fromisoformat(value)
 
@@ -69,6 +70,8 @@ class DayRecord(BaseModel):
     hrv_method: str | None = Field(default=None, max_length=120)
     steps: Nonnegative | None = None
     active_energy: Nonnegative | None = None
+    steps_goal: Annotated[float, Field(ge=1_000, le=30_000)] | None = None
+    active_energy_goal: Annotated[float, Field(ge=100, le=1_500)] | None = None
     sleep_source: str | None = Field(default=None, max_length=300)
     score_version: str = Field(min_length=1, max_length=80)
     payload: dict[str, Any]
@@ -274,6 +277,38 @@ def comparison(date: Annotated[WakeDate, Query()]):
         {"user": {key: row[key] for key in ("id", "name", "time_zone", "updated_at")},
          "day": json.loads(row["record"]) if row["record"] is not None else None} for row in rows
     ]}
+
+
+@app.get("/v1/comparison/history")
+def comparison_history(
+    from_date: Annotated[WakeDate, Query(alias="from")],
+    to_date: Annotated[WakeDate, Query(alias="to")],
+):
+    if to_date < from_date:
+        raise HTTPException(422, "The end date must not precede the start date")
+    if (to_date - from_date).days >= MAX_COMPARISON_DAYS:
+        raise HTTPException(422, f"Comparison history is limited to {MAX_COMPARISON_DAYS} inclusive wake dates")
+    with connect() as conn:
+        rows = conn.execute(
+            """SELECT u.id, u.name, u.time_zone, u.updated_at,
+                      json_remove(d.record, '$.payload') AS record
+               FROM users u LEFT JOIN days d
+                   ON d.user_id = u.id AND d.wake_date BETWEEN ? AND ?
+               ORDER BY lower(u.name), u.id, d.wake_date""",
+            (from_date.isoformat(), to_date.isoformat()),
+        ).fetchall()
+    # The left join retains people who have not shared any dates in this window.
+    # Missing dates remain absent rather than becoming synthetic zero scores.
+    people = {}
+    for row in rows:
+        if row["id"] not in people:
+            people[row["id"]] = {
+                "user": {key: row[key] for key in ("id", "name", "time_zone", "updated_at")},
+                "days": [],
+            }
+        if row["record"] is not None:
+            people[row["id"]]["days"].append(json.loads(row["record"]))
+    return {"from": from_date.isoformat(), "to": to_date.isoformat(), "users": list(people.values())}
 
 
 @app.get("/v1/users/{user_id}/days")

@@ -36,6 +36,7 @@ def record(day="2026-11-29", **overrides):
         "sleep_hours": 7.7, "sleep_goal_hours": 8, "efficiency": 94,
         "resting_hr": 52, "hrv": 61, "hrv_method": "RMSSD", "steps": 6400,
         "active_energy": 420, "sleep_source": "Oura Ring", "score_version": "youra-goals-v1",
+        "steps_goal": None, "active_energy_goal": None,
         "payload": {
             "day": {"date": "2026-11-29T06:00:00Z", "night": {
                 "start": "2026-11-29T04:00:00Z", "end": "2026-11-29T12:00:00Z",
@@ -112,6 +113,8 @@ def test_swift_omitted_optionals_are_saved_as_unknown(client, user):
     assert saved["sleep_score"] is None
     assert saved["sleep_hours"] is None
     assert saved["hrv_method"] is None
+    assert saved["steps_goal"] is None
+    assert saved["active_energy_goal"] is None
     assert saved["payload"] == minimal["payload"]
 
 
