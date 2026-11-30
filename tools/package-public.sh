@@ -23,7 +23,7 @@ for file in app.py schema.sql Dockerfile compose.yaml requirements.txt requireme
 done
 cp "$REPO/server/tests/"*.py "$BUNDLE/server/tests/"
 APP="$REPO/apps/ios/OuraApp"
-for file in OuraApp.swift Models.swift Core.swift WorkCoordinator.swift Components.swift Reports.swift DayExport.swift RawData.swift HeartRate.swift Theme.swift BLETransport.swift RingSync.swift ProfileSettings.swift ModelProgress.swift CrashCatch.c CrashCatch.h Diagnostics.swift HealthExport.swift Info-personal.plist PersonalHealth.entitlements project-personal.yml project-public.yml Public.xcconfig Signing.example.xcconfig LaunchScreen.storyboard; do
+for file in OuraApp.swift Models.swift Core.swift WorkCoordinator.swift Components.swift Reports.swift DayExport.swift RawData.swift HeartRate.swift Theme.swift BLETransport.swift RingSync.swift ProfileSettings.swift ModelProgress.swift CrashCatch.c CrashCatch.h Diagnostics.swift HealthExport.swift Info-personal.plist PersonalHealth.entitlements PrivacyInfo.xcprivacy project-personal.yml project-public.yml Public.xcconfig Signing.example.xcconfig LaunchScreen.storyboard; do
   cp "$APP/$file" "$BUNDLE/apps/ios/OuraApp/"
 done
 cp -R "$APP/Personal" "$APP/PersonalTests" "$APP/Assets.xcassets" "$BUNDLE/apps/ios/OuraApp/"
