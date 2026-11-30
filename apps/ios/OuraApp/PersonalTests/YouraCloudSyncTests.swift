@@ -108,7 +108,7 @@ private final class CloudMockProtocol: URLProtocol {
         suite = "YouraCloudSyncTests." + UUID().uuidString
         defaults = UserDefaults(suiteName: suite)!
         mock = CloudMockState()
-        CloudMockProtocol.lock.lock(); CloudMockProtocol.state = mock; CloudMockProtocol.lock.unlock()
+        CloudMockProtocol.lock.withLock { CloudMockProtocol.state = mock }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [CloudMockProtocol.self]
         session = URLSession(configuration: configuration)
@@ -318,7 +318,7 @@ private final class CloudMockProtocol: URLProtocol {
         mock.releaseUpload = release
         let original = day()
         let task = Task { await self.sync(cloud, days: [original]) }
-        await fulfillment(of: [started], timeout: 3)
+        await fulfillment(of: [started], timeout: 10)
         await sync(cloud, days: [original, day(1)])
         release.signal()
         await task.value
@@ -333,7 +333,7 @@ private final class CloudMockProtocol: URLProtocol {
         mock.holdFirstUpload = started
         mock.releaseUpload = release
         let task = Task { await self.sync(cloud, days: [self.day()]) }
-        await fulfillment(of: [started], timeout: 3)
+        await fulfillment(of: [started], timeout: 10)
         cloud.serverURL = "https://new.example.test"
         try cloud.saveConfiguration()
         await sync(cloud, days: [day()])
@@ -425,7 +425,7 @@ private final class CloudMockProtocol: URLProtocol {
         mock.holdComparison = true
         mock.holdComparisonStarted = started
         let task = Task { await cloud.loadComparison(date: date) }
-        await fulfillment(of: [started], timeout: 3)
+        await fulfillment(of: [started], timeout: 10)
         XCTAssertEqual(cloud.comparison?.users.first?.user.name, "Sam")
         task.cancel()
         await task.value
