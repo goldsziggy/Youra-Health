@@ -54,28 +54,53 @@ with the scores so differing personal goals remain visible.
 ## Bind mount a host directory
 
 To keep the SQLite files in a chosen host directory, replace the named-volume
-mount with `-v /absolute/path/youra-data:/data` when running the container. The
-container runs as UID/GID `10001:10001`, so the directory must be writable by that
-user. For example, on a Linux server:
+mount with `-v /absolute/path/youra-data:/data` when running the container. Startup
+prepares the selected directory and existing SQLite files under `/data`, then
+runs the API as UID/GID `10001:10001`. It does not recursively change other files
+in that directory. Set `PUID` and `PGID` to select a different owner, for example
+Unraid's usual `99:100`:
 
 ```sh
-sudo mkdir -p /srv/youra-data
-sudo chown 10001:10001 /srv/youra-data
 docker run -d --name youra-sync --restart unless-stopped \
   -p 127.0.0.1:8080:8080 \
-  -v /srv/youra-data:/data \
+  -e PUID=99 -e PGID=100 \
+  -v /mnt/user/appdata/youra:/data \
   ghcr.io/goldsziggy/youra-health-server:latest
 ```
 
-With Compose, change the API volume line to `/srv/youra-data:/data` instead.
+With Compose, change the API volume line to your chosen host directory, for
+example `/srv/youra-data:/data`, and set `PUID`/`PGID` in `.env` if needed.
 Mount the whole directory, not only the database file: SQLite may also create
 `youra.sqlite3-wal` and `youra.sqlite3-shm` files. Use local disk storage with normal
 file-locking support. Run one API container per database file.
 
+An explicit Docker `--user` or Compose `user:` setting is respected. In that case
+the entrypoint cannot fix ownership: make the directory and any existing database
+files writable by that user yourself. This also supports rootless installations
+whose mount already belongs to the selected user. Automatic ownership preparation
+is limited to paths inside `/data`; custom mounts elsewhere must be writable.
+
 The API does not log request bodies. Its database path is configured with
 `SQLITE_PATH` (default `/data/youra.sqlite3`); a custom path must stay inside a
 persistent writable mount. Compose also supports `YOURA_BIND`, `YOURA_PORT` and
-`YOURA_IMAGE`. `DATABASE_URL` and `POSTGRES_PASSWORD` are no longer used.
+`YOURA_IMAGE`, `PUID` and `PGID`. `DATABASE_URL` and `POSTGRES_PASSWORD` are no longer used.
+
+### Startup says “unable to open database file”
+
+The server creates the SQLite file and tables on first start. It does not need a
+pre-created database. Check these settings:
+
+- The host directory is mounted **read-write** at `/data`.
+- `SQLITE_PATH` is `/data/youra.sqlite3`, a file path, not `/data` or a host path.
+- For Unraid, use the host path `/mnt/user/appdata/youra`, container path `/data`,
+  and variables `PUID=99`, `PGID=100`. Privileged mode is unnecessary.
+- If an explicit `user:` override or filesystem permissions prevent ownership
+  changes, that user needs write access to the directory and existing database,
+  `-wal` and `-shm` files. Read-only mounts cannot host a writable SQLite database.
+
+Pull the updated image and recreate the container with the same data mount. Do
+not delete the database or volume. Startup failures now report the configured
+file path and the access needed; existing database files are preserved.
 
 ## Switching from the PostgreSQL version
 
@@ -151,7 +176,7 @@ Use SQLite's online backup API to create a consistent snapshot while the server
 is running, then copy that snapshot out of the container:
 
 ```sh
-docker compose exec -T api python -c "import os, sqlite3; source = sqlite3.connect(os.environ.get('SQLITE_PATH', '/data/youra.sqlite3'), timeout=10); target = sqlite3.connect('/tmp/youra-backup.sqlite3'); source.backup(target); target.close(); source.close()"
+docker compose exec -T api python /app/entrypoint.py python -c "import os, sqlite3; source = sqlite3.connect(os.environ.get('SQLITE_PATH', '/data/youra.sqlite3'), timeout=10); target = sqlite3.connect('/tmp/youra-backup.sqlite3'); source.backup(target); target.close(); source.close()"
 docker compose cp api:/tmp/youra-backup.sqlite3 ./youra-backup.sqlite3
 docker compose exec -T api rm -f /tmp/youra-backup.sqlite3
 ```
@@ -159,7 +184,7 @@ docker compose exec -T api rm -f /tmp/youra-backup.sqlite3
 Do not copy only the live database file while the API is running: committed data
 may still be in its WAL file. To restore, stop the API, place the snapshot as
 `youra.sqlite3` in a fresh data directory or volume, ensure UID `10001` can write
-the directory and file, and start the API with that mount. Keep the former data
+the directory and file (or your chosen `PUID`), and start the API with that mount. Keep the former data
 volume until the restore is verified. The backup includes names and health
 records, so store it with your private backups.
 

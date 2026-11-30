@@ -18,7 +18,7 @@ cp tools/morning-brief/install.py tools/morning-brief/server.py tools/morning-br
 cp Cargo-public.toml "$BUNDLE/Cargo-public.toml"
 cp .github/workflows/public-ios.yml .github/workflows/sync-server.yml "$BUNDLE/.github/workflows/"
 mkdir -p "$BUNDLE/server/tests"
-for file in app.py schema.sql Dockerfile compose.yaml requirements.txt requirements-dev.txt README.md .env.example .dockerignore .gitignore; do
+for file in app.py entrypoint.py schema.sql Dockerfile compose.yaml requirements.txt requirements-dev.txt README.md .env.example .dockerignore .gitignore; do
   cp "$REPO/server/$file" "$BUNDLE/server/"
 done
 cp "$REPO/server/tests/"*.py "$BUNDLE/server/tests/"

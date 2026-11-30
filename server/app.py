@@ -145,7 +145,23 @@ class BodyLimit:
 
 
 def database_path() -> Path:
-    return Path(os.environ.get("SQLITE_PATH", "/data/youra.sqlite3"))
+    configured = os.environ.get("SQLITE_PATH", "/data/youra.sqlite3")
+    path = Path(configured)
+    if not configured.strip() or not path.is_absolute() or path.is_dir():
+        raise RuntimeError(
+            "SQLITE_PATH must be an absolute file path, for example /data/youra.sqlite3. "
+            "Mount the containing directory at /data; do not set SQLITE_PATH to the directory itself."
+        )
+    return path
+
+
+def storage_setup_error(path: Path, error: Exception) -> RuntimeError:
+    return RuntimeError(
+        f"Cannot initialize SQLITE_PATH={path} as UID {os.geteuid()} GID {os.getegid()}: {error}. "
+        "SQLite needs a writable directory and, if present, a writable database file and WAL/SHM files. "
+        "Mount the whole data directory read-write. For a bind mount, set PUID/PGID to its owner "
+        "or grant the configured Docker user access. Existing database files have not been removed."
+    )
 
 
 @contextmanager
@@ -163,10 +179,14 @@ def connect():
 
 
 def initialize_database():
-    database_path().parent.mkdir(parents=True, exist_ok=True)
-    with connect() as conn:
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.executescript(Path(__file__).with_name("schema.sql").read_text(encoding="utf-8"))
+    path = database_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.executescript(Path(__file__).with_name("schema.sql").read_text(encoding="utf-8"))
+    except (OSError, sqlite3.Error) as error:
+        raise storage_setup_error(path, error) from error
 
 
 @asynccontextmanager

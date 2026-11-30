@@ -1,4 +1,5 @@
 *
 !app.py
+!entrypoint.py
 !schema.sql
 !requirements.txt

@@ -99,3 +99,29 @@ def test_simultaneous_phones_keep_separate_complete_histories(database):
         assert saved[str(user_id)]["sleep_score"] == score + 3
         assert "payload" not in saved[str(user_id)]
         assert len(api.read_days(user_id, date(2026, 11, 29), date(2026, 11, 29))["days"]) == 1
+
+
+@pytest.mark.parametrize("configured", ["", "relative.sqlite3"])
+def test_invalid_database_path_explains_required_file_path(monkeypatch, configured):
+    monkeypatch.setenv("SQLITE_PATH", configured)
+    with pytest.raises(RuntimeError, match="SQLITE_PATH must be an absolute file path"):
+        api.initialize_database()
+
+
+def test_directory_path_is_rejected_without_changing_existing_files(tmp_path, monkeypatch):
+    sentinel = tmp_path / "existing.txt"
+    sentinel.write_text("keep this")
+    monkeypatch.setenv("SQLITE_PATH", str(tmp_path))
+    with pytest.raises(RuntimeError, match="file path"):
+        api.initialize_database()
+    assert sentinel.read_text() == "keep this"
+
+
+def test_invalid_existing_database_is_preserved_with_actionable_error(tmp_path, monkeypatch):
+    database = tmp_path / "existing.sqlite3"
+    original = b"This is not a SQLite database; do not overwrite it."
+    database.write_bytes(original)
+    monkeypatch.setenv("SQLITE_PATH", str(database))
+    with pytest.raises(RuntimeError, match="SQLITE_PATH=.*existing.sqlite3.*writable directory"):
+        api.initialize_database()
+    assert database.read_bytes() == original
