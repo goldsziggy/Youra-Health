@@ -8,11 +8,13 @@ model does not change your firmware or make unsupported measurements appear.
 | First generation | Not validated; disabled | Import dated export fields or read available HealthKit data |
 | Gen 2 | Not validated; disabled | Import dated export fields or read available HealthKit data |
 | Gen 3 Heritage / Horizon | A Gen 3 Horizon authenticated and synced on a user's device | Available when the source contains those records |
-| Ring 4 / Ceramic | Shared protocol path; untested in this fork | Available when the source contains those records |
+| Ring 4 / Ceramic | A Ring 4 owner reports manual sync works; sleep records not yet observed. Ceramic untested | Available when the source contains those records |
 | Ring 5 | Upstream reports live sync; untested in this fork | Available when the source contains those records |
 | Unknown / future models | Existing-key sync experimental; new pairing disabled | Import/HealthKit does not require a live connection |
 
-Only Gen 3 Horizon authentication and sync have been confirmed in this app.
+Gen 3 Horizon authentication and sync have been confirmed in this app. On December
+2, 2026, a Ring 4 owner reported successful manual sync but no visible sleep data;
+this is a user report, not validation of the new reconnect/background behavior.
 Battery response, complete-night stages, enabling standard measurements, and every
 firmware variant still require physical-device checks. Do not advertise universal
 Bluetooth compatibility or medical accuracy.

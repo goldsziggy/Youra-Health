@@ -136,7 +136,7 @@ struct PersonalOverview: View {
             }
             .navigationTitle("Today")
             .listSectionSpacing(.compact)
-            .refreshable { await model.refresh() }
+            .refreshable { await model.refreshFromRing(ring, force: true) }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) { PersonalRingHeader(ring: ring, openRing: openRing) }
             }
@@ -246,9 +246,9 @@ private struct PersonalRingHeader: View {
                     Image(systemName: ring.batterySymbol)
                     Text(ring.batteryPercent.map { "\($0)%" } ?? "—").monospacedDigit()
                 }
-                Text(ring.connectionState.rawValue).font(.caption2)
+                Text(ring.connectionSummary).font(.caption2).lineLimit(1)
             }.font(.caption).frame(minWidth: 70, minHeight: 44)
-        }.accessibilityLabel("Oura ring, \(ring.connectionState.rawValue), battery \(ring.batteryPercent.map { "\($0) percent, last reading" } ?? "unavailable"). Open ring details.")
+        }.accessibilityLabel("Oura ring, \(ring.connectionSummary), battery \(ring.batteryPercent.map { "\($0) percent, last reading" } ?? "unavailable"). Open ring details.")
     }
 }
 

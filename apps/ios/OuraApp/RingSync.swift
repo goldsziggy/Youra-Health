@@ -319,6 +319,7 @@ final class SyncProgressBridge: SyncProgressListener, @unchecked Sendable {
 /// Orchestrates a sync and exposes progress to the UI.
 @MainActor
 final class RingSync: ObservableObject {
+    static let shared = RingSync()
     enum ConnectionState: String { case disconnected = "Not connected", connecting = "Connecting", authenticating = "Checking ring", connected = "Connected" }
     @Published private(set) var connectionState = ConnectionState.disconnected
     @Published private(set) var checkingBattery = false
@@ -357,6 +358,36 @@ final class RingSync: ObservableObject {
     // with data on the ring" (resume eagerly) from "never reached the ring".
     private static let syncIncompleteKey = "ring.sync-incomplete"
 
+    /// Only history transfer may use a bounded background grant. Other database work
+    /// continues to use WorkCoordinator's foreground-only policy.
+    private var historyRunning = false
+    private var scheduledBackgroundRun = false
+    private var backgroundLease: UIBackgroundTaskIdentifier = .invalid
+    private var backgroundLeaseID = UUID()
+    private static let peripheralIDKey = "ring.authenticated-peripheral-id"
+    private var canTransferHistory: Bool {
+        Self.mayTransferHistory(active: UIApplication.shared.applicationState != .background,
+                                protectedData: UIApplication.shared.isProtectedDataAvailable,
+                                backgroundGranted: scheduledBackgroundRun || backgroundLease != .invalid)
+    }
+    static func mayTransferHistory(active: Bool, protectedData: Bool, backgroundGranted: Bool) -> Bool {
+        protectedData && (active || backgroundGranted)
+    }
+    var connectionSummary: String {
+        Self.summary(state: connectionState, busy: busy, interrupted: hasIncompleteSync,
+                     lastSync: lastSuccessfulSyncAt, issue: connectionIssue,
+                     paired: knownSerial != nil || Keychain.loadKey() != nil)
+    }
+    static func summary(state: ConnectionState, busy: Bool, interrupted: Bool,
+                        lastSync: Date?, issue: String?, paired: Bool) -> String {
+        if state == .connecting || state == .authenticating { return state.rawValue }
+        if busy { return "Syncing" }
+        if issue != nil { return "Needs attention" }
+        if interrupted { return "Sync incomplete" }
+        if state == .connected { return "Connected" }
+        if lastSync != nil { return "Synced · idle" }
+        return paired ? "Ready to sync" : "Set up ring"
+    }
     private var transport: BLETransport?
     private var session: RingSession?
     private var pump: Task<Void, Never>?
@@ -390,13 +421,20 @@ final class RingSync: ObservableObject {
     }
 
     init() {
-        for name in [UIApplication.didEnterBackgroundNotification, UIApplication.protectedDataWillBecomeUnavailableNotification] {
+        for name in [UIApplication.didEnterBackgroundNotification, UIApplication.didBecomeActiveNotification, UIApplication.protectedDataWillBecomeUnavailableNotification] {
             lifecycleObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
                     guard let self else { return }
+                    if name == UIApplication.didBecomeActiveNotification { self.endBackgroundLease(); return }
                     if !self.busy { self.closeStatusConnection(); return }
-                    WorkCoordinator.shared.beginCleanup()
-                    self.pause()
+                    if name == UIApplication.didEnterBackgroundNotification,
+                       self.historyRunning, UIApplication.shared.isProtectedDataAvailable {
+                        self.continueHistoryInBackground()
+                    } else {
+                        WorkCoordinator.shared.beginCleanup()
+                        self.pause()
+                        self.endBackgroundLease()
+                    }
                 }
             })
         }
@@ -404,10 +442,62 @@ final class RingSync: ObservableObject {
         lastSuccessfulSyncAt = timestamp > 0 ? Date(timeIntervalSince1970: timestamp) : nil
     }
 
-    private func makeTransport() -> BLETransport {
+    private func rememberAuthenticatedPeripheral(t: BLETransport?) async {
+        guard let t, let id = await t.peripheralIdentifier() else { return }
+        UserDefaults.standard.set(id.uuidString, forKey: Self.peripheralIDKey)
+    }
+
+    private func continueHistoryInBackground() {
+        guard YouraBackgroundRingSync.shared.isEnabled else { pause(); return }
+        guard !scheduledBackgroundRun, backgroundLease == .invalid else { return }
+        let leaseID = UUID()
+        backgroundLeaseID = leaseID
+        backgroundLease = UIApplication.shared.beginBackgroundTask(withName: "continue-ring-sync") { [weak self] in
+            Task { @MainActor in
+                guard let self, self.backgroundLeaseID == leaseID,
+                      self.backgroundLease != .invalid else { return }
+                if UIApplication.shared.applicationState == .background { self.pause() }
+                self.endBackgroundLease()
+            }
+        }
+        if backgroundLease == .invalid { pause() }
+    }
+
+    private func endBackgroundLease() {
+        backgroundLeaseID = UUID()
+        guard backgroundLease != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundLease)
+        backgroundLease = .invalid
+    }
+
+    /// A short, system-scheduled opportunity, never a perpetual keep-alive.
+    /// Protected storage and the pairing key must already be available.
+    func runInBackground() async -> Bool {
+        guard !Task.isCancelled, !busy, YouraBackgroundRingSync.shared.isEnabled,
+              UIApplication.shared.isProtectedDataAvailable,
+              RingGeneration.selected.permitsDirectSync,
+              let key = Keychain.loadKey() else { return false }
+        guard Self.shouldSyncAutomatically(now: Date(), successful: lastSuccessfulSyncAt,
+                                           attempted: lastAutomaticAttemptAt, incomplete: hasIncompleteSync,
+                                           paused: paused, force: false) else { return true }
+        scheduledBackgroundRun = true
+        defer { scheduledBackgroundRun = false }
+        lastAutomaticAttemptAt = Date()
+        return await run(keyHex: key, maxAttempts: 1, source: "background") != nil
+    }
+
+    func cancelBackgroundRefresh() {
+        guard scheduledBackgroundRun else { return }
+        pause()
+    }
+
+    private func makeTransport(preferKnown: Bool = true) -> BLETransport {
         let id = UUID(); transportID = id
         connectionState = .connecting
-        let t = BLETransport(nameContains: "Oura", onConnectionChanged: { [weak self] connected in
+        let t = BLETransport(nameContains: "Oura",
+                             preferredPeripheralID: preferKnown ? UserDefaults.standard.string(forKey: Self.peripheralIDKey).flatMap(UUID.init(uuidString:)) : nil,
+                             scanInBackground: scheduledBackgroundRun || UIApplication.shared.applicationState == .background,
+                             onConnectionChanged: { [weak self] connected in
             Task { @MainActor in
                 guard let self, self.transportID == id else { return }
                 self.connectionState = connected ? .authenticating : .disconnected
@@ -453,6 +543,7 @@ final class RingSync: ObservableObject {
                 throw NSError(domain: "RingStatus", code: 1, userInfo: [NSLocalizedDescriptionKey: "A different ring answered. Cached battery was retained; check your pairing key."])
             }
             rememberSerial(report.serial)
+            await rememberAuthenticatedPeripheral(t: transport)
             batteryPercent = Int(report.percent); batteryReadAt = Date()
             UserDefaults.standard.set(batteryPercent, forKey: "ring.battery.percent")
             UserDefaults.standard.set(batteryReadAt, forKey: "ring.battery.read-at")
@@ -677,7 +768,7 @@ final class RingSync: ObservableObject {
         dlog("pair", "start — scanning for a reset ring")
         status = "looking for a ring on its charger…"
         closeStatusConnection()
-        let t = makeTransport()
+        let t = makeTransport(preferKnown: false)
         do {
             try await t.connect()
         } catch {
@@ -705,6 +796,7 @@ final class RingSync: ObservableObject {
             // will not hand it back.
             Keychain.saveKey(report.keyHex)
             rememberSerial(report.serial)
+            await rememberAuthenticatedPeripheral(t: t)
             dlog("pair", "paired \(report.serial) minted=\(report.minted)")
             status = "paired with \(report.serial) — key saved to this iPhone. Back it up: it can't be read off the ring."
             return report.keyHex
@@ -735,20 +827,33 @@ final class RingSync: ObservableObject {
             status = "key must be 32 hex characters"
             return nil
         }
-        guard WorkCoordinator.shared.available else { status = "Sync paused. Open the app to resume."; return nil }
+        guard canTransferHistory else { status = "Sync paused. Open the app to resume."; return nil }
         closeStatusConnection()
         busy = true
+        historyRunning = true
         paused = false
-        WorkCoordinator.shared.invalidateAnalysis()
-        await WorkGate.shared.acquire()
-        defer { Task { await WorkGate.shared.release() }; WorkCoordinator.shared.endCleanup() }
-        guard !paused, WorkCoordinator.shared.available else { busy = false; return nil }
+        defer { busy = false; historyRunning = false; endBackgroundLease() }
+        if source == "background" {
+            guard await WorkGate.shared.tryAcquire() else { return nil }
+        } else {
+            WorkCoordinator.shared.invalidateAnalysis()
+            await WorkGate.shared.acquire()
+        }
+        let report = await transferHistory(key: key, maxAttempts: maxAttempts, source: source)
+        // Background task completion must follow actual gate release, not merely
+        // scheduling an unstructured release that iOS might suspend first.
+        await WorkGate.shared.release()
+        WorkCoordinator.shared.endCleanup()
+        return report
+    }
+
+    private func transferHistory(key: String, maxAttempts: Int, source: String) async -> SyncReport? {
+        guard !paused, canTransferHistory else { return nil }
         markedIncompleteThisRun = false
         // A multi-hour first sync must not die because the screen locked; SyncView
         // refreshes this when the app becomes active again.
         IdleTimerLock.acquire("ring-sync")
         defer {
-            busy = false
             IdleTimerLock.release("ring-sync")
             pump?.cancel()
             pump = nil
@@ -765,14 +870,14 @@ final class RingSync: ObservableObject {
         // safe and cheap. Retries cover both connect failures and mid-sync drops.
         var connectedDuringRun = source == "resume"
         for attempt in 1...max(1, maxAttempts) {
-            if paused || Task.isCancelled || !WorkCoordinator.shared.available { status = "Sync paused. Return to the app to resume."; return nil }
+            if paused || Task.isCancelled || !canTransferHistory { status = "Sync paused. Return to the app to resume."; return nil }
             attemptID = UUID().uuidString
             dlog("sync", "attempt=\(attempt) id=\(attemptID) run=\(runID)")
             if attempt > 1 {
                 dlog("sync", "attempt \(attempt)/\(maxAttempts); resuming from the checkpointed cursor in 3 s")
                 status = "Connection lost. Retrying (\(attempt) of \(maxAttempts))…"
                 do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return nil }
-                guard !paused, WorkCoordinator.shared.available else { return nil }
+                guard !paused, canTransferHistory else { return nil }
             }
 
             status = attempt == 1 ? "Looking for your ring nearby…" : "Looking for your ring again (attempt \(attempt)/\(maxAttempts))…"
@@ -781,7 +886,7 @@ final class RingSync: ObservableObject {
             // BLETransport's notification stream is per-connection.
             let t = makeTransport()
             do {
-                try await t.connect(timeout: source == "automatic" ? 10 : 50)
+                try await t.connect(timeout: source == "background" ? 15 : source == "automatic" ? 25 : 50)
             } catch {
                 if paused { status = "Sync paused. Return to the app to resume."; return nil }
                 dlog("sync", "BLE connect FAILED: \(error)")
@@ -791,6 +896,10 @@ final class RingSync: ObservableObject {
                 if case BLEError.poweredOff = error { status = "Bluetooth is unavailable. Check Bluetooth and app permissions in Settings."; return nil }
                 t.disconnect()
                 if case BLEError.ringNotAdvertising(let count) = error, !connectedDuringRun {
+                    if source == "background" {
+                        status = "Ring out of range. Automatic sync will try again later."
+                        return nil
+                    }
                     connectionIssue = "Your ring wasn’t found"
                     status = count > 0
                         ? "Place your ring on its charger nearby. Disconnect it from other phones, then try again."
@@ -833,6 +942,7 @@ final class RingSync: ObservableObject {
                     UserDefaults.standard.removeObject(forKey: "ring.battery.read-at")
                 }
                 rememberSerial(report.serial)
+                await rememberAuthenticatedPeripheral(t: t)
                 lastReport = report
                 if let percent = report.batteryPercent {
                     batteryPercent = Int(percent)
@@ -847,7 +957,7 @@ final class RingSync: ObservableObject {
                 clearIncompleteSync()
                 let daytimeHR = UserDefaults.standard.bool(forKey: "ring.measurements.enable-hr")
                 let spo2 = UserDefaults.standard.bool(forKey: "ring.measurements.enable-spo2")
-                if daytimeHR || spo2 {
+                if (daytimeHR || spo2) && UIApplication.shared.applicationState == .active {
                     status = "Sync saved. Updating requested measurement settings…"
                     do { measurementStatus = try await s.enableStandardMeasurements(daytimeHr: daytimeHR, spo2: spo2) }
                     catch { measurementStatus = "Sync saved; measurement settings could not be confirmed: \(error.localizedDescription)" }
@@ -855,6 +965,7 @@ final class RingSync: ObservableObject {
                 }
                 dlog("sync", "OK run=\(runID) inserted=\(report.inserted) events=\(report.eventsSynced) cursor=\(report.nextCursor)")
                 status = "Sync complete."
+                YouraBackgroundRingSync.shared.scheduleIfEligible()
                 return report
             } catch {
                 // the Rust layer packs the diagnostic detail (auth state, missing

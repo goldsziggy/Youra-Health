@@ -11,6 +11,8 @@ import UniformTypeIdentifiers
     @Published var preferences = PersonalPreferences.load()
     @Published var status = "Connect Apple Health and sync your ring to get started."
     @Published var refreshing = false
+    @Published private(set) var refreshingRing = false
+    @Published private(set) var ringSyncFailed = false
     @Published var lastRefresh: Date?
     @Published var archiveCount = 0
     @Published var importStatus = ""
@@ -27,6 +29,7 @@ import UniformTypeIdentifiers
     private var cache: PersonalCacheWorker?
     private var authorized = UserDefaults.standard.bool(forKey: "personal.health.connected")
     private var refreshPending = false
+    private var ringResumePendingOnActivation = false
     private var scheduled: Task<Void, Never>?
     private var goalSyncTask: Task<Void, Never>?
     var isDemo: Bool {
@@ -87,7 +90,7 @@ import UniformTypeIdentifiers
             await refresh()
         } catch { status = "Apple Health: \(error.localizedDescription)" }
     }
-    func refresh() async {
+    func refresh(syncAfter: Bool = true) async {
         guard !isDemo else { return }
         guard !refreshing else { refreshPending = true; return }
         refreshing = true
@@ -124,10 +127,68 @@ import UniformTypeIdentifiers
             if changed { days = result.days }
             await prepareLive()
             lastRefresh = now
-            Task { await syncCloud() }
+            if syncAfter { Task { await syncCloud() } }
             status = authorized ? "Updated. Missing values can mean no samples or read access unavailable; HealthKit does not disclose read denial." : (result.ringError == nil ? "Ring data updated. Connect Apple Health for Apple Watch metrics." : "Imported history updated. Live ring data is unavailable; connect Apple Health for Apple Watch metrics.")
         } catch { status = "Refresh failed; cached data retained. \(error.localizedDescription)" }
     }
+    /// One refresh pipeline for launch, foreground ticks, pull-to-refresh and retry.
+    /// Ring work finishes before aggregation and upload; overlapping ticks do nothing.
+    func refreshFromRing(_ ring: RingSync, force: Bool = false, deferBusyOnActivation: Bool = false) async {
+        guard !isDemo, !refreshingRing, WorkCoordinator.shared.available else { return }
+        if ring.busy {
+            // Only activation may defer a retry. A periodic tick that happens
+            // during a manual attempt must not turn its failure into another try.
+            if deferBusyOnActivation { ringResumePendingOnActivation = true }
+            return
+        }
+        ringResumePendingOnActivation = false
+        refreshingRing = true
+        ringSyncFailed = false
+        defer { refreshingRing = false }
+        if ring.canSyncAutomatically(force: force) {
+            let report = await ring.syncAutomaticallyIfNeeded(force: force)
+            guard WorkCoordinator.shared.available else { return }
+            ringSyncFailed = report == nil
+            await refresh(syncAfter: false)
+            if report != nil { await sendDailyBriefAfterOuraSync() }
+        } else {
+            await refresh(syncAfter: false)
+        }
+        await syncCloud()
+    }
+
+    /// A background transfer can still be running when the app becomes active.
+    /// Its busy-to-idle transition refreshes saved data without another ring sync.
+    func refreshAfterCompletedRing(_ ring: RingSync) async {
+        guard !isDemo, !ring.busy, !refreshingRing, WorkCoordinator.shared.available else { return }
+        if ringResumePendingOnActivation {
+            ringResumePendingOnActivation = false
+            if ring.hasIncompleteSync {
+                // A shared background transfer may expire just after opening.
+                // Resume once under the normal cooldown; this run cannot re-arm
+                // the flag, even if its own attempt is interrupted again.
+                await refreshFromRing(ring)
+                return
+            }
+        }
+        guard let completed = ring.lastSuccessfulSyncAt,
+              lastRefresh.map({ $0 < completed }) ?? true else { return }
+        if refreshing {
+            // Existing aggregation may have read before the ring committed. Its
+            // normal coalescing path runs once more and uploads the fresh result.
+            refreshPending = true
+            return
+        }
+        refreshingRing = true
+        ringSyncFailed = false
+        defer { refreshingRing = false }
+        await refresh(syncAfter: false)
+        await sendDailyBriefAfterOuraSync()
+        await syncCloud()
+    }
+
+    func clearRingSyncFailure() { ringSyncFailed = false }
+
     func savePreferences() {
         Task { await prepareLive() }
         guard !isDemo else { return }
@@ -253,11 +314,9 @@ struct PersonalDashboard: View {
     @Environment(\.modelContext) private var context
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model = PersonalDashboardModel()
-    @StateObject private var ring = RingSync()
+    @StateObject private var ring = RingSync.shared
     @StateObject private var foregroundSync = YouraForegroundSync()
     @State private var starting = true
-    @State private var foregroundRefreshing = false
-    @State private var lastForegroundRefresh: Date?
     @State private var showingOpeningSync = false
     @State private var openingSyncFailed = false
     @State private var loadingPhase = "Loading saved data…"
@@ -277,12 +336,15 @@ struct PersonalDashboard: View {
             PersonalSettings(model: model).tabItem { Label("Settings", systemImage: "gearshape") }.tag(3)
         }
         .tint(YouraStyle.tint)
-        .accessibilityHidden(starting || showingOpeningSync)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if !starting && (ring.busy || model.refreshingRing || model.ringSyncFailed || showingOpeningSync) {
+                ringSyncBanner
+            }
+        }
+        .accessibilityHidden(starting)
         .overlay {
-            if starting || showingOpeningSync {
-                PersonalLaunchView(message: loadingMessage, failed: openingSyncFailed,
-                    continueAction: starting ? nil : { showingOpeningSync = false },
-                    retryAction: openingSyncFailed ? { Task { await refreshForeground(force: true) } } : nil)
+            if starting {
+                PersonalLaunchView(message: "Loading saved data…")
                     .accessibilityAddTraits(.isModal)
             }
         }
@@ -292,7 +354,7 @@ struct PersonalDashboard: View {
             #endif
             await model.start(context: context)
             starting = false
-            updateCloudSync()
+            updateForegroundSync()
             #if DEBUG
             if model.isDemo && ProcessInfo.processInfo.arguments.contains("--preview-sleep-settings") { tab = 3 }
             if model.isDemo && ProcessInfo.processInfo.arguments.contains("--demo-compare") { tab = 4 }
@@ -305,47 +367,58 @@ struct PersonalDashboard: View {
                 return
             }
             #endif
-            await refreshForeground(force: true)
         }
         .onChange(of: scenePhase) { _, phase in
-            updateCloudSync()
-            if phase == .active && !starting { Task { await refreshForeground() } }
+            updateForegroundSync()
+            if phase == .background && !model.isDemo { YouraBackgroundRingSync.shared.scheduleIfEligible() }
+        }
+        .onChange(of: ring.lastSuccessfulSyncAt) { _, _ in model.clearRingSyncFailure() }
+        .onChange(of: ring.busy) { _, busy in
+            if !busy && scenePhase == .active && !starting && !model.refreshingRing {
+                Task { await model.refreshAfterCompletedRing(ring) }
+            }
         }
         .onDisappear { foregroundSync.stop() }
     }
-    private func updateCloudSync() {
-        let model = model
-        foregroundSync.setActive(scenePhase == .active && !starting && !model.isDemo) {
-            await model.syncCloud()
+    private func updateForegroundSync() {
+        let model = model, ring = ring
+        var activationTick = true
+        foregroundSync.setActive(scenePhase == .active && !starting && !model.isDemo) { [weak model, weak ring] in
+            guard let model, let ring else { return }
+            let deferBusyOnActivation = activationTick
+            activationTick = false
+            await model.refreshFromRing(ring, deferBusyOnActivation: deferBusyOnActivation)
         }
     }
-    private var loadingMessage: String {
-        if foregroundRefreshing && ring.busy && !ring.status.isEmpty { return ring.status }
-        return loadingPhase
+    private var ringSyncBanner: some View {
+        let failed = !ring.busy && !model.refreshingRing && (model.ringSyncFailed || openingSyncFailed)
+        let message = showingOpeningSync ? loadingPhase : ring.checkingBattery ? ring.batteryStatus
+            : ring.busy && !ring.status.isEmpty ? ring.status
+            : failed ? (ring.status.isEmpty ? "Ring sync could not finish. Saved data is still available." : ring.status)
+            : "Updating your dashboard…"
+        let title = failed ? "Sync needs attention" : ring.checkingBattery ? "Checking your ring"
+            : ring.busy || showingOpeningSync ? "Syncing your ring" : "Updating your dashboard"
+        return HStack(spacing: 12) {
+            if !failed { ProgressView().controlSize(.small) }
+            else { Image(systemName: "exclamationmark.circle").foregroundStyle(.orange) }
+            Button { tab = 2 } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.subheadline.weight(.semibold))
+                    Text(message).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }.buttonStyle(.plain).accessibilityHint("Opens ring details; your saved dashboard stays available.")
+            if failed {
+                Button("Retry") {
+                    if model.isDemo { openingSyncFailed = false }
+                    else { Task { await model.refreshFromRing(ring, force: true) } }
+                }.font(.subheadline.weight(.semibold)).disabled(ring.busy || model.refreshingRing)
+            }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .background(.regularMaterial)
+        .accessibilityIdentifier("ring-sync-banner")
     }
-    private func refreshForeground(force: Bool = false) async {
-        guard WorkCoordinator.shared.available else { return }
-        guard !foregroundRefreshing else { return }
-        if !force && !ring.hasIncompleteSync, let lastForegroundRefresh, Date().timeIntervalSince(lastForegroundRefresh) < 15 { return }
-        foregroundRefreshing = true; lastForegroundRefresh = Date()
-        defer { foregroundRefreshing = false }
-        let shouldSync = !model.isDemo && ring.canSyncAutomatically(force: force)
-        openingSyncFailed = false
-        if shouldSync {
-            showingOpeningSync = true
-            loadingPhase = "Connecting to your Oura ring…"
-            let report = await ring.syncAutomaticallyIfNeeded(force: force)
-            loadingPhase = "Updating your dashboard…"
-            await model.refresh()
-            if report != nil {
-                await model.sendDailyBriefAfterOuraSync()
-                showingOpeningSync = false
-            } else if scenePhase == .active {
-                openingSyncFailed = true
-                loadingPhase = ring.status.isEmpty ? "Your ring couldn’t sync. Check Bluetooth and keep your ring nearby, then try again." : ring.status
-            } else { showingOpeningSync = false }
-        } else { await model.refresh() }
-    }
+
 }
 struct PersonalTrends: View {
     @ObservedObject var model: PersonalDashboardModel
@@ -531,13 +604,18 @@ struct PersonalRing: View {
     @State private var confirmPairing = false
     @AppStorage("ring.measurements.enable-hr") private var enableHR = false
     @AppStorage("ring.measurements.enable-spo2") private var enableSpO2 = false
+    @AppStorage("ring.background-sync.enabled") private var backgroundSync = true
     @AppStorage("ring.generation") private var generation = RingGeneration.unknown.rawValue
     private var selectedGeneration: RingGeneration { RingGeneration(rawValue: generation) ?? .unknown }
     var body: some View {
         NavigationStack {
             Form {
                 Section("Battery") {
-                    Label(ring.connectionState.rawValue, systemImage: ring.connectionState == .connected ? "checkmark.circle.fill" : "circle.dotted")
+                    Text(ring.connectionSummary).font(.headline)
+                    LabeledContent("Bluetooth link", value: ring.connectionState.rawValue)
+                    if let synced = ring.lastSuccessfulSyncAt {
+                        LabeledContent("Last completed sync", value: synced.formatted(date: .abbreviated, time: .shortened)).font(.caption)
+                    }
                     if ring.checkingBattery { ProgressView("Refreshing battery…") }
                     if let percent = ring.batteryPercent {
                         Label("\(percent)%", systemImage: ring.batterySymbol).font(.title2)
@@ -545,9 +623,17 @@ struct PersonalRing: View {
                         if let time = ring.batteryReadAt { Text("Read from ring \(time.formatted(date: .abbreviated, time: .shortened))").font(.caption) }
                     } else { Text("Battery unavailable until the next successful battery read.") }
                     Button("Refresh battery") { Task { await ring.refreshBattery() } }.disabled(ring.busy || model.isDemo)
-                    Text("Battery refreshes on opening the app. The connection indicator describes the current Bluetooth link; a saved percentage is not proof of connection.").font(.footnote).foregroundStyle(.secondary)
+                    Text("The Bluetooth link is released after syncing, so an idle ring can show Not connected while its saved data is up to date. The ring keeps collecting measurements without a continuous phone connection. Battery readings include their actual read time.").font(.footnote).foregroundStyle(.secondary)
                     if !ring.batteryStatus.isEmpty { Text(ring.batteryStatus).font(.caption).foregroundStyle(.secondary) }
                     if ring.lastReport != nil && ring.lastReport?.batteryPercent == nil { Text("The latest sync succeeded, but the ring did not answer the battery request. Any displayed reading is older.").font(.caption) }
+                }
+                Section("Automatic sync") {
+                    Toggle("Allow background ring refresh", isOn: $backgroundSync)
+                        .onChange(of: backgroundSync) { _, enabled in YouraBackgroundRingSync.shared.setEnabled(enabled) }
+                    Text("Youra checks the ring when you open the app and about every five minutes while it stays open. Background refresh is best effort: iOS chooses when to run it, and it may pause while protected data is locked or after you force-quit the app. There is no fixed background timer.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Text("A first sync can take longer while saved ring history is downloaded. You can keep using the dashboard during sync; interrupted transfers resume from their saved checkpoint.")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("Ring compatibility") {
                     Picker("Your ring model", selection: $generation) {
@@ -564,8 +650,7 @@ struct PersonalRing: View {
                     Button("Sync ring") {
                         Task {
                             if await ring.run(keyHex: key) != nil {
-                                await model.refresh()
-                                await model.sendDailyBriefAfterOuraSync()
+                                await model.refreshAfterCompletedRing(ring)
                             }
                         }
                     }.disabled(ring.busy || model.refreshing || !selectedGeneration.permitsDirectSync)
@@ -582,8 +667,7 @@ struct PersonalRing: View {
                                 // A successful pairing saves the only copy to this iPhone's
                                 // device-only Keychain before returning.
                                 if await ring.run(keyHex: newKey) != nil {
-                                    await model.refresh()
-                                    await model.sendDailyBriefAfterOuraSync()
+                                    await model.refreshAfterCompletedRing(ring)
                                 }
                             }
                         }
@@ -594,6 +678,7 @@ struct PersonalRing: View {
                     if ring.busy { ProgressView() }
                     Text(ring.status).font(.footnote)
                 }
+                YouraRingSleepStatusSection(days: model.days, sleepInput: model.preferences.resolvedSleepInput, lastSync: ring.lastSuccessfulSyncAt)
                 Section("Available data") {
                     Toggle("Enable automatic daytime heart rate on sync", isOn: $enableHR)
                     Toggle("Enable automatic blood oxygen on sync", isOn: $enableSpO2)

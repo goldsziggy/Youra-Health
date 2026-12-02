@@ -1261,6 +1261,9 @@ struct BuildStamp: View {
 
 @main
 struct OuraApp: App {
+    #if PERSONAL_HEALTH
+    @UIApplicationDelegateAdaptor(YouraAppDelegate.self) private var appDelegate
+    #endif
     init() { DiagStore.shared.bootstrap() }
     var body: some Scene {
         WindowGroup {

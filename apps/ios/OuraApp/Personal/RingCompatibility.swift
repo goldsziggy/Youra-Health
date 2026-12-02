@@ -18,7 +18,7 @@ enum RingGeneration: String, Codable, CaseIterable, Identifiable {
     var supportNote: String {
         switch self {
         case .gen3: return "Direct sync confirmed on one Gen 3 Horizon. This is not validation of every firmware or metric."
-        case .ring4: return "Shared protocol implementation; live sync has not been tested on Ring 4 in this app. Treat as experimental."
+        case .ring4: return "Manual sync reported by a Ring 4 owner; complete sleep records and background behavior still need device validation. Ceramic is untested."
         case .ring5: return "Upstream reports Ring 5 sync. This fork has not been hardware-tested on Ring 5; treat as experimental."
         case .gen1, .gen2: return "Legacy Bluetooth is not validated here. Use Oura account export import or available Apple Health records; direct sync and pairing are disabled."
         case .unknown: return "Identify your ring before pairing. Existing-key sync is experimental; matching Bluetooth services do not prove model compatibility."

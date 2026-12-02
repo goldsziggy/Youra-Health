@@ -47,10 +47,11 @@ the installation's preferences are restored from a device backup.
 
 Sync runs whenever the app opens or returns to the foreground, then every five
 minutes while active. It also runs after data refresh and score-goal changes.
-Periodic sync uploads saved phone history; the existing ring sync on app opening
-downloads new Bluetooth records separately. Leaving the app stops the periodic
-timer; an upload already in progress may finish. There is no promise of unattended
-background syncing. Failed uploads remain eligible
+The foreground pipeline first downloads new Bluetooth records when eligible, then
+rebuilds daily history and uploads it. Leaving the app stops the periodic timer;
+an upload already in progress may finish. Optional background ring refresh is
+best-effort and scheduled by iOS; downloaded records are rebuilt and uploaded when
+the app is active again. Failed uploads remain eligible
 for retry; unchanged acknowledged days are skipped and changed days replace the
 same person's existing record for that date. The first sync includes saved history.
 

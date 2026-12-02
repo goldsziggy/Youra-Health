@@ -52,8 +52,8 @@ enum BLEError: Error, CustomStringConvertible {
     }
 }
 
-/// Scans for an Oura ring advertising the service (filtered by case-insensitive
-/// name), connects, discovers the write + notify characteristics, and bridges them
+/// Reconnects a previously authenticated ring, or scans for the Oura service (with
+/// a foreground name fallback), discovers its characteristics, and bridges them
 /// to `RingTransport`. Mirrors `oura-link::ble::Connection`.
 // @unchecked Sendable: continuations are taken/resumed under `lock`, and the rest of
 // the mutable CB state is only touched on the central manager's callback queue.
@@ -65,7 +65,17 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
     private var peripheral: CBPeripheral?
     private var writeChar: CBCharacteristic?
     private let nameContains: String
+    private let preferredPeripheralID: UUID?
+    private let scanInBackground: Bool
     private let onConnectionChanged: (@Sendable (Bool) -> Void)?
+    private var attemptedPreferredConnection = false
+    private var connectingPreferredPeripheral = false
+    private var preferredConnectionTimeout: DispatchWorkItem?
+    private var preferredConnectionBudget: TimeInterval = 8
+    // A timed-out cached connection can still deliver its cancellation callback.
+    // Do not reuse that peripheral until cancellation completes, or the old callback
+    // could close a new connection to the same CoreBluetooth object.
+    private var cancellingPreferredPeripheral: CBPeripheral?
 
     private var notifyContinuation: AsyncStream<Data>.Continuation?
     // recreated per connect() so a reconnect gets a fresh, live stream — the previous
@@ -101,8 +111,12 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
     // of the continuations so a success and a timeout can't both resume one (a crash).
     private let lock = NSLock()
 
-    init(nameContains: String = "Oura", onConnectionChanged: (@Sendable (Bool) -> Void)? = nil) {
+    init(nameContains: String = "Oura", preferredPeripheralID: UUID? = nil,
+         scanInBackground: Bool = false,
+         onConnectionChanged: (@Sendable (Bool) -> Void)? = nil) {
         self.nameContains = nameContains
+        self.preferredPeripheralID = preferredPeripheralID
+        self.scanInBackground = scanInBackground
         self.onConnectionChanged = onConnectionChanged
         super.init()
         // CoreBluetooth requires a SERIAL queue for delegate callbacks; a concurrent
@@ -128,6 +142,7 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
                     guard connectCont == nil, writeChar == nil else { c.resume(throwing: BLEError.busy); return }
                     connectCont = c
                     stage = "initializing Bluetooth"
+                    preferredConnectionBudget = min(8, max(0, timeout / 3))
                     notifications = AsyncStream(bufferingPolicy: .bufferingOldest(256)) { self.notifyContinuation = $0 }
                     let work = DispatchWorkItem { [weak self] in
                         guard let self, self.connectCont != nil else { return }
@@ -140,13 +155,28 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
                     }
                     connectTimeout = work
                     bleQueue.asyncAfter(deadline: .now() + timeout, execute: work)
-                    if central.state == .poweredOn { startScan() }
+                    if central.state == .poweredOn { startConnection() }
                     else if [.poweredOff, .unauthorized, .unsupported].contains(central.state) {
                         finishConnect(.failure(BLEError.poweredOff))
                     }
                 }
             }
         } onCancel: { self.abort() }
+    }
+
+    /// The caller may persist this only after the ring's authentication succeeds.
+    /// CoreBluetooth identifiers and connection state stay on the delegate queue.
+    func peripheralIdentifier() async -> UUID? {
+        await withCheckedContinuation { continuation in
+            bleQueue.async { [self] in
+                guard !closed, connectCont == nil, writeChar != nil,
+                      let peripheral, peripheral.state == .connected else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: peripheral.identifier)
+            }
+        }
     }
 
     private static func name(of state: CBManagerState) -> String {
@@ -161,9 +191,53 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
         }
     }
 
+    private func startConnection() {
+        guard !closed, connectCont != nil, peripheral == nil, !central.isScanning else { return }
+        if !attemptedPreferredConnection, let preferredPeripheralID {
+            attemptedPreferredConnection = true
+            if let known = central.retrievePeripherals(withIdentifiers: [preferredPeripheralID]).first {
+                connectingPreferredPeripheral = true
+                peripheral = known
+                known.delegate = self
+                stage = "reconnecting to the saved ring"
+                dlog("ble", "reconnecting to saved ring id=\(known.identifier.uuidString.suffix(12)); scan fallback in \(preferredConnectionBudget)s")
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, !self.closed, self.connectCont != nil,
+                          self.connectingPreferredPeripheral else { return }
+                    self.fallbackFromPreferredConnection(cancelConnection: true)
+                }
+                preferredConnectionTimeout = work
+                bleQueue.asyncAfter(deadline: .now() + preferredConnectionBudget, execute: work)
+                central.connect(known, options: nil)
+                return
+            }
+            dlog("ble", "saved ring is not in the Bluetooth cache; scanning")
+        }
+        startScan()
+    }
+
+    private func fallbackFromPreferredConnection(cancelConnection: Bool) {
+        preferredConnectionTimeout?.cancel()
+        preferredConnectionTimeout = nil
+        connectingPreferredPeripheral = false
+        if let oldPeripheral = peripheral {
+            peripheral = nil
+            oldPeripheral.delegate = nil
+            if cancelConnection {
+                cancellingPreferredPeripheral = oldPeripheral
+                central.cancelPeripheralConnection(oldPeripheral)
+            }
+        }
+        writeChar = nil
+        pendingNotify = 0
+        dlog("ble", "saved ring did not connect promptly; scanning for a current advertisement")
+        startScan()
+    }
+
     private func startScan() {
+        guard !closed, connectCont != nil, peripheral == nil else { return }
         lock.lock(); stage = "scanning; no ring advertisement seen yet"; lock.unlock()
-        dlog("ble", "scanning (unfiltered, allow duplicates); matching service \(RingUUID.service)")
+        dlog("ble", "scanning (\(scanInBackground ? "service-filtered background" : "unfiltered, allow duplicates")); matching service \(RingUUID.service)")
         // UNFILTERED scan, matching done in didDiscover: an OS-side service filter
         // reports nothing when the ring isn't advertising, which is indistinguishable
         // from broken Bluetooth. Seeing (and counting) other devices' advertisements
@@ -172,9 +246,11 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
         // 128-bit service UUID + manufacturer data), so its name only arrives in the
         // scan response, which a worn ring in low-power mode answers lazily. Without
         // duplicates iOS may coalesce the ring into a single early, name-less report.
+        // iOS background discovery requires an explicit service filter; duplicate
+        // advertisements and local-name-only discovery are foreground conveniences.
         central.scanForPeripherals(
-            withServices: nil,
-            options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+            withServices: scanInBackground ? [RingUUID.service] : nil,
+            options: [CBCentralManagerScanOptionAllowDuplicatesKey: !scanInBackground])
     }
 
     /// Finish the inbound frame stream so a Rust drain blocked on `recv` returns at once
@@ -224,7 +300,7 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
         switch central.state {
         case .poweredOn:
             poweredOn = true
-            if connectCont != nil { startScan() }
+            if connectCont != nil { startConnection() }
         case .poweredOff, .unauthorized, .unsupported:
             finishConnect(.failure(BLEError.poweredOff))
             closeOnQueue()
@@ -237,7 +313,8 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
         // ignore a discovery that arrives after the attempt already resolved (e.g. a
         // callback queued just past the timeout) — don't start a stray connection.
         lock.lock(); let active = connectCont != nil; lock.unlock()
-        guard active, !closed, self.peripheral == nil else { return }
+        guard active, !closed, self.peripheral == nil,
+              cancellingPreferredPeripheral !== peripheral else { return }
         let advName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
             ?? peripheral.name ?? ""
         let advServices = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
@@ -262,7 +339,7 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
         // when the name is missing (the name lives in the scan response, which a worn
         // ring may not have answered yet). Name match covers factory-reset shapes.
         let isRing = advServices.contains(RingUUID.service)
-            || (!advName.isEmpty && lowerName.contains(nameContains.lowercased()))
+            || (!scanInBackground && !advName.isEmpty && lowerName.contains(nameContains.lowercased()))
         if !isRing {
             // count distinct non-ring devices as radio liveness proof; log the first
             // few so the transcript shows what the scan IS seeing.
@@ -293,7 +370,10 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        guard !closed, self.peripheral === peripheral else { return }
+        guard !closed, connectCont != nil, self.peripheral === peripheral else { return }
+        preferredConnectionTimeout?.cancel()
+        preferredConnectionTimeout = nil
+        connectingPreferredPeripheral = false
         let mtu = peripheral.maximumWriteValueLength(for: .withResponse)
         dlog("ble", "GATT connected (maxWrite=\(mtu)B); discovering the Oura service")
         lock.lock(); stage = "discovering services/characteristics"; lock.unlock()
@@ -302,15 +382,31 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral,
                         error: Error?) {
+        if cancellingPreferredPeripheral === peripheral {
+            cancellingPreferredPeripheral = nil
+            return
+        }
         guard !closed, self.peripheral === peripheral else { return }
         dlog("ble", "GATT connect FAILED: \(error.map { String(describing: $0) } ?? "no error info")")
+        if connectingPreferredPeripheral {
+            fallbackFromPreferredConnection(cancelConnection: false)
+            return
+        }
         finishConnect(.failure(error ?? BLEError.notFound))
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral,
                         error: Error?) {
+        if cancellingPreferredPeripheral === peripheral {
+            cancellingPreferredPeripheral = nil
+            return
+        }
         guard !closed, self.peripheral === peripheral else { return }
         dlog("ble", "peripheral disconnected: \(error.map { String(describing: $0) } ?? "clean")")
+        if connectingPreferredPeripheral {
+            fallbackFromPreferredConnection(cancelConnection: false)
+            return
+        }
         notifyContinuation?.finish()
         closed = true
         onConnectionChanged?(false)
@@ -469,6 +565,9 @@ final class BLETransport: NSObject, RingTransport, CBCentralManagerDelegate, CBP
     }
 
     private func finishConnect(_ result: Result<Void, Error>) {
+        preferredConnectionTimeout?.cancel()
+        preferredConnectionTimeout = nil
+        connectingPreferredPeripheral = false
         lock.lock()
         let c = connectCont; connectCont = nil
         let timer = connectTimeout; connectTimeout = nil

@@ -27,6 +27,11 @@
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>bluetooth-central</string>
+		<string>fetch</string>
+	</array>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.goldsziggy.youra.ring-refresh</string>
 	</array>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Youra connects to your Oura ring over Bluetooth to read your health data on-device.</string>

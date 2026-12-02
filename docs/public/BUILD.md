@@ -65,6 +65,8 @@ or incomplete. **Apple Watch · Apple Health** reads Watch sleep only; **Automat
 fallback** explicitly enables source fallback. Older installations retain an explicitly
 selected Watch preference; otherwise they use direct Oura. Today and Sleep show the
 actual source and transport. A successful sync alone does not prove a complete night.
+**Ring → Sleep recording** distinguishes no dated night, a night awaiting complete
+stages, and usable direct sleep, independently of the dashboard's selected source.
 
 Skin temperature is shown in °F. Raw storage remains Celsius. A temperature
 deviation is converted as a difference (×1.8), not an absolute temperature.
@@ -72,15 +74,28 @@ Read [the formulas](SLEEP.md) for coverage requirements and interpretation.
 
 ## Battery and connection
 
-Cold launch attempts a history sync with the existing device-only key, refreshing
-battery as part of it. Rapid foreground changes are coalesced; normal returns use a
-three-minute cooldown, while interrupted transfers resume from their checkpoint.
-The loading screen lets you continue with saved data during transfer, or retry after
-a failure. An automatic fresh scan waits up to 10 seconds for Bluetooth. If unreachable, the saved
-percentage stays visible; tap the top-right indicator for its timestamp and retry.
+Opening the app and five-minute foreground refreshes attempt history sync with the
+existing device-only key, refreshing battery as part of it. Cold launches and normal
+returns honor a three-minute cooldown; interrupted transfers resume from their
+checkpoint. A compact progress banner keeps saved charts usable during transfer.
+Automatic connection attempts wait up to 25 seconds and try the last authenticated
+peripheral before scanning. If unreachable, the saved percentage stays visible;
+tap the top-right indicator for its timestamp and retry.
+“Synced · idle” means the last transfer completed and the Bluetooth link is released.
 “Connected” means the current authenticated link, not a successful sync sometime
-in the past. The app releases this status link in the background and on full sync.
+in the past. The app releases the link after a full sync, and releases idle status
+connections in the background.
 Other Bluetooth clients can prevent a connection; close them or use the charger.
+
+**Ring → Background sync** enables limited continuation of an in-progress transfer
+and system-scheduled refresh opportunities. iOS chooses whether and when these run;
+this is not a guaranteed interval or continuous connection. A refresh requests its
+next opportunity no earlier than 15 minutes later, uses one connection attempt, and
+cancels after 20 seconds with bounded checkpoint cleanup. It skips a busy database.
+Locked/protected storage and force-quitting can prevent background sync. The pairing
+key remains accessible only while unlocked. Large first downloads may still need
+the app open; subsequent transfers resume the saved cursor. Dashboard aggregation
+and server uploads happen when the app is active again.
 
 Score colors use this app's presentation bands: High (85+), Moderate (70–84), Low
 (below 70). They are not clinical thresholds or a replacement for Oura algorithms.
